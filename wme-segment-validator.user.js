@@ -6,7 +6,7 @@
 // @supportURL   https://github.com/dinkaftac/wme-segment-validator/issues
 // @updateURL    https://raw.githubusercontent.com/dinkaftac/wme-segment-validator/main/wme-segment-validator.user.js
 // @downloadURL  https://raw.githubusercontent.com/dinkaftac/wme-segment-validator/main/wme-segment-validator.user.js
-// @version      0.28.10
+// @version      0.28.11
 // @description  Segment validator: viewport / managed area / driven area / custom polygon (draw or shapefile), save-triggered re-checks, soft highlights under the roads, clickable error list. Official WME SDK only.
 // @match        https://www.waze.com/*/editor*
 // @match        https://beta.waze.com/*/editor*
@@ -23,7 +23,7 @@
 
   const ID = 'wme-segment-validator';
   const NAME = 'Segment Validator';
-  const VERSION = '0.28.10';
+  const VERSION = '0.28.11';
   const LAYER = 'segment-validator-highlights';
   const HALO_LAYER = 'segment-validator-current';   // halo behind the highlight for the focused segment
   const SCOPE_LAYER = 'segment-validator-scope';
@@ -1300,6 +1300,8 @@
     for (const s of cands) {
       let hits = out.get(s.id) || [];
       const old = state.store.get(s.id), un = out.unknown && out.unknown.get(s.id);
+      const r = recent.get(s.id);
+      if (r) Object.assign(r, { mid: lineMidpoint(s.geometry.coordinates), geometry: s.geometry, unknown: !!un, gone: false });
       const vs = {};
       for (const id of hits) if (GEOM_RULES.has(id)) { const t = out.ctx.vs.get(`${s.id}:${id}`); if (t != null) vs[id] = t; }
       if (old && un) {
@@ -1329,7 +1331,7 @@
     return forget([...new Set([...dead, ...[...state.store.values()].filter(e => !have.has(e.id) && e.mid[0] >= ext[0] && e.mid[0] <= ext[2] && e.mid[1] >= ext[1] && e.mid[1] <= ext[3]).map(e => e.id)])]);
   }
   async function forget(gone) {
-    for (const id of gone) { state.store.delete(id); state.visited.delete(id); if (state.currentId === id) state.currentId = null; }
+    for (const id of gone) { state.store.delete(id); state.visited.delete(id); if (state.currentId === id) state.currentId = null; if (recent.has(id)) recent.get(id).gone = true; }
     if (gone.length) {
       log.info(`removed ${gone.length} listed segment(s) that no longer exist: ${gone.slice(0, 20).join(',')}`);
       await sdk.Map.removeAllFeaturesFromLayer({ layerName: HALO_LAYER });
@@ -1456,6 +1458,7 @@
   function endSweep() {
     if (sweepPrev) { state.limitToViewport = sweepPrev.lim; state.accumulate = sweepPrev.acc; sweepPrev = null; }
     state.sweeping = false; state.sweepCancel = false; state.sweepPaused = false;
+    if (ui.sweepCtl) ui.sweepHome.append(ui.sweepCtl);
     if (ui.sweepBtn) ui.sweepBtn.textContent = 'Sweep area';
     if (ui.pauseBtn) { ui.pauseBtn.textContent = 'Pause'; ui.pauseBtn.disabled = true; }
   }
@@ -1486,6 +1489,7 @@
     state.limitToViewport = true; state.accumulate = true;
     ui.sweepBtn.textContent = 'Stop sweep';
     ui.pauseBtn.disabled = false;
+    if (ui.sweepCtl) ui.sweepSlot.append(ui.sweepCtl);   // stays in sight while its group is closed
     let home = null;                                  // where the map was before the sweep, restored when it ends
     try { home = { c: await sdk.Map.getMapCenter(), z: await sdk.Map.getZoomLevel() }; } catch (e) { /* no restore */ }
     try {
@@ -1779,9 +1783,14 @@
   const pending = new Set();
   let editShapeLogged = false;
   const liveSegs = new Set(), liveNodes = new Set();
+  // "Just edited": roads you changed since the last save, and the roads connected to them. Not stored.
+  const recent = new Map();                         // id -> { id, mid, geometry, rt, before: Set, conn, unknown, gone }; newest last
+  const RECENT_MAX = 30;
+  let liveBefore = null;                            // the issues as they were when the first edit of a batch arrived
   let liveTimer = 0, liveBusy = false, liveAgain = false;
   function collectEdited(payload) {
     if (!editShapeLogged) { editShapeLogged = true; log.info(`wme-after-edit payload sample: ${fmt(payload).slice(0, 400)}`); }
+    if (state.enabled && !liveBefore) liveBefore = new Map(state.store);
     const list = (payload && (payload.affectedObjects || (payload.detail && payload.detail.affectedObjects))) || [];
     for (const o of list) {
       const type = String((o && (o.objectType ?? o.type)) ?? '').toLowerCase();
@@ -1791,6 +1800,73 @@
       ids.forEach(i => { pending.add(i); liveSegs.add(i); });
     }
     scheduleLive();
+  }
+  const onIssues = e => (e ? e.hits.filter(id => state.rules[id]) : []);
+  function noteRecent({ cands, out, before, core, edited, ctx, loaded }) {
+    for (const [id, r] of recent) if (!ctx.seg.has(id) && (deletedIds.has(id) || (loaded && (id < 0 || edited.has(id))))) r.gone = true;
+    for (const id of edited) {                      // deleted, split or merged: listed here only if it had an issue
+      const old = before.get(id);
+      if (ctx.seg.has(id) || !loaded || recent.has(id) || !onIssues(old).length) continue;
+      recent.set(id, { id, mid: old.mid, geometry: old.geometry, rt: old.rt, before: new Set(old.hits), conn: false, unknown: false, gone: true });
+    }
+    const add = cands.filter(s => {
+      const was = onIssues(before.get(s.id)), now = onIssues(state.store.get(s.id));
+      if (edited.has(s.id)) return true;
+      if (core.has(s.id)) return was.length > 0 || now.length > 0;
+      return String(was) !== String(now);           // any other road: only if this edit changed its result
+    }).sort((a, b) => edited.has(a.id) - edited.has(b.id));   // edited roads go in last, so they show first
+    for (const s of add) {
+      const old = recent.get(s.id);
+      const seen = new Set([...((old && old.before) || []), ...((before.get(s.id) || {}).hits || []), ...((state.store.get(s.id) || {}).hits || [])]);
+      recent.delete(s.id);
+      recent.set(s.id, { id: s.id, mid: lineMidpoint(s.geometry.coordinates), geometry: s.geometry, rt: s.roadType, before: seen,
+        conn: !edited.has(s.id) && (old ? old.conn : true), unknown: !!(out && out.unknown.get(s.id)), gone: false });
+    }
+    while (recent.size > RECENT_MAX) recent.delete(recent.keys().next().value);
+  }
+  function recentStatus(r) {                        // worked out when drawn, so later scans are reflected too
+    const now = onIssues(state.store.get(r.id));
+    if (now.length) return { mark: '\u2716', colour: '#c62828', text: `still: ${now.map(id => RULE_BY_ID[id].label).join(' \u00B7 ')}` };
+    const had = [...r.before].some(id => state.rules[id]);
+    if (r.gone) return { mark: '\u2012', colour: '#757575', text: 'removed (deleted, split or merged)' };
+    if (r.unknown) return { mark: '?', colour: '#b26a00', text: 'not fully checked (roads or names not loaded)' };
+    return had ? { mark: '\u2714', colour: '#2e7d32', text: 'fixed' } : { mark: '\u2714', colour: '#2e7d32', text: 'no issues' };
+  }
+  function renderRecent() {
+    if (!recent.size) return;
+    const collapsed = !!state.collapsed.edited;
+    const head = h('div', { style: 'position:sticky;top:0;z-index:1;background:#455a64;color:#fff;font-weight:bold;padding:3px 6px;cursor:pointer;' },
+      `${collapsed ? '\u25B6' : '\u25BC'} Just edited (${recent.size})`,
+      h('span', { textContent: 'clear', title: 'Empty this group (the issue list stays)', style: 'float:right;font-weight:normal;text-decoration:underline',
+        onclick: ev => { ev.stopPropagation(); recent.clear(); renderList(); } }));
+    head.onclick = () => { state.collapsed.edited = !collapsed; persistSoon(); renderList(); };
+    ui.list.append(head);
+    if (collapsed) return;
+    for (const r of [...recent.values()].reverse()) {
+      const st = recentStatus(r);
+      const text = `#${r.id}${r.conn ? ' (connected)' : ''} ${st.text}`;
+      const row = h('div', { title: text, style: `padding:3px 4px;border-left:6px solid ${st.colour};border-bottom:1px solid #eee;cursor:pointer;`
+        + (state.verbose ? '' : 'white-space:nowrap;overflow:hidden;text-overflow:ellipsis;') + (r.id === state.currentId ? 'background:#e3f2fd;' : '') },
+        h('b', { textContent: `${st.mark} `, style: `color:${st.colour}` }), text);
+      row.dataset.recent = r.id;
+      row.onclick = () => goRecent(r).catch(e => log.warn('open edited road', e));
+      ui.list.append(row);
+    }
+  }
+  async function goRecent(r) {
+    const e = state.store.get(r.id), vis = onIssues(e);
+    if (vis.length) return goTo({ ...e, vis, sev: worst(vis) });
+    state.currentId = r.id;                         // nothing wrong with it (any more): just show where it is
+    if (!state.highlightOnly) {
+      const cur = await sdk.Map.getZoomLevel();
+      await sdk.Map.setMapCenter({ lonLat: { lon: r.mid[0], lat: r.mid[1] }, zoomLevel: clampZoom(Math.max(cur, state.zoomTo)) });
+    }
+    if (r.gone) await sdk.Map.removeAllFeaturesFromLayer({ layerName: HALO_LAYER });
+    else {
+      await drawHalo(r);
+      if (state.selectOnJump) { await waitMapIdle(); await sdk.Editing.setSelection({ selection: { ids: [r.id], objectType: 'segment' } }); }
+    }
+    renderList();
   }
   // Re-check right after every edit (before saving), so a highlight clears as soon as the problem is fixed.
   function scheduleLive() {
@@ -1805,12 +1881,16 @@
     try {
       const segIds = [...liveSegs], nodeIds = [...liveNodes];
       liveSegs.clear(); liveNodes.clear();
+      const before = liveBefore || new Map(state.store);
+      liveBefore = null;
       const all = await getSegments();
       const ctx = await buildContext(all);
       const targets = new Map();
       const add = s => { if (s) targets.set(s.id, s); };
       for (const id of segIds) { const s = ctx.seg.get(id); if (s) { add(s); ends(s).forEach(n => at(ctx, n).forEach(add)); } else if (all.length) state.store.delete(id); }   // edited but gone: deleted / replaced
       for (const n of nodeIds) at(ctx, n).forEach(add);
+      const core = new Set(targets.keys());         // the edited roads and what they connect to
+      for (const id of recent.keys()) add(ctx.seg.get(id));   // keeps the group right after an undo that names nothing
       // Focused (default): besides the edited roads and their neighbours, only listed roads that were flagged against
       // one of them. If WME names nothing, or an edited road is gone (deleted, split, merged), also what is on screen.
       // Not focused: every listed road that is loaded. Anything not checked stays listed as it is.
@@ -1821,10 +1901,13 @@
         const s = ctx.seg.get(id);
         if (!s) continue;
         const related = Object.values(e.vs || {}).some(t => edited.has(t));
+        if (related) core.add(id);
         if (!state.editFocus || related || (ext && bboxHit(segBBox(s), ext))) add(s);
       }
       const cands = [...targets.values()];
-      if (cands.length) commit(cands, await evaluate(cands, ctx));
+      const out = cands.length ? await evaluate(cands, ctx) : null;
+      if (out) commit(cands, out);
+      noteRecent({ cands, out, before, core, edited, ctx, loaded: all.length > 0 });
       await dropGone(all);
       await refreshView();
       saveResultsSoon();
@@ -1836,6 +1919,10 @@
     }
   }
   async function onSaveFinished(payload) {
+    if (!(payload && payload.success === false)) {
+      liveBefore = null;
+      if (recent.size) { recent.clear(); renderList(); }
+    }
     if (!state.autoSave || !state.enabled) return;
     if (payload && payload.success === false) return log.info('save failed: keeping pending ids');
     const ids = [...pending];
@@ -1998,6 +2085,8 @@
     const n = sev => v.filter(e => e.sev === sev).length;
     ui.pos.textContent = `${idx >= 0 ? idx + 1 : '-'} / ${v.length}  · ${n('error')} errors · ${n('warning')} warnings · ${n('note')} notes (stored ${state.store.size})`;
     ui.list.textContent = '';
+    if (ui.listOptSum) ui.listOptSum.textContent = state.filterSev !== 'all' || state.filterRule !== 'all' || state.hideVisited ? 'List options (filter on)' : 'List options';
+    renderRecent();
     let shown = 0;
     for (const sev of ['error', 'warning', 'note']) {
       const grp = v.filter(e => e.sev === sev);
@@ -2038,7 +2127,7 @@
         ui.list.append(row);
       }
     }
-    if (v.length > shown && !Object.values(state.collapsed).every(Boolean)) {
+    if (v.length > shown && v.some(e => !state.collapsed[e.sev])) {
       const more = h('button', { textContent: `Show more (${v.length - shown} left)` });
       more.onclick = () => { state.listLimit += PAGE; renderList(); };
       ui.list.append(more);
@@ -2116,7 +2205,7 @@
     return goTo(v[i]);
   }
   async function clearHighlights() {
-    state.store.clear(); state.visited.clear(); state.currentId = null;
+    state.store.clear(); state.visited.clear(); state.currentId = null; recent.clear(); liveBefore = null;
     await sdk.Map.removeAllFeaturesFromLayer({ layerName: HALO_LAYER });
     await refreshView();
     saveResults();
@@ -2928,17 +3017,20 @@
         v => { state.filterRule = v; state.listLimit = PAGE; refreshView(); })), ' ',
       mkSelect([['severity', 'Sort: severity'], ['distance', 'Sort: distance'], ['id', 'Sort: segment id']], state.sortBy,
         v => { state.sortBy = v; refreshView(); }));
-    const results = section('Error list', true,
+    ui.listOptSum = h('summary', { textContent: 'List options', style: 'cursor:pointer;font-size:12px' });
+    const listOptions = rememberOpen(h('details', { style: 'margin-top:4px' }, ui.listOptSum,
       filters,
       mkCheck('Show issues under the address of the selected segment / place', state.editBox, v => { state.editBox = v; persistSoon(); paintEditBox(); }),
       mkCheck('Hide visited', state.hideVisited, v => { state.hideVisited = v; refreshView(); }),
       mkCheck('Detailed issues (one per line, with a hint)', state.verbose, v => { state.verbose = v; persistSoon(); refreshView(); if (typeof renderPlaceList === 'function') renderPlaceList(); }),
+      h('div', { style: 'margin-top:4px;font-size:12px' }, 'Zoom to level ', zoomInput, ' (never zooms out)'),
+      mkCheck('Select segment when jumping (hides this tab while selected)', state.selectOnJump, v => { state.selectOnJump = v; })), 'list:options', false);
+    const results = section('Error list', true,
+      listOptions,
       h('div', { style: 'font-size:11px;margin-top:4px' },
         ...['error', 'warning', 'note'].map(k => h('span', { style: 'margin-right:10px' }, h('span', { textContent: '\u25CF ', className: `wsv-dot-${k}`, style: `color:${PALETTE[k]}` }), SEV_NAME[k]))),
       h('div', { style: 'margin-top:4px' }, mkBtn('\u25C0 Prev', () => step(-1)), ui.pos, mkBtn('Next \u25B6', () => step(1))),
       ui.list,
-      h('div', { style: 'margin-top:4px;font-size:12px' }, 'Zoom to level ', zoomInput, ' (never zooms out)'),
-      mkCheck('Select segment when jumping (hides this tab while selected)', state.selectOnJump, v => { state.selectOnJump = v; }),
       h('div', { style: 'margin-top:4px' },
         mkCopyBtn('Copy list', () => 'id\tseverity\trules\tlon\tlat\n' + state.view.map(e =>
           [e.id, e.sev, e.vis.join('|'), e.mid[0].toFixed(6), e.mid[1].toFixed(6)].join('\t')).join('\n')),
@@ -3020,20 +3112,20 @@
     debugBox.addEventListener('toggle', paintLog);
     root.addEventListener('change', persistSoon);
     root.addEventListener('input', persistSoon);
-    const roadsPane = h('div');
-    roadsPane.append(
-      mkCheck('Enabled', state.enabled, async v => {
-        state.enabled = v;
-        for (const layerName of [LAYER, HALO_LAYER, SCOPE_LAYER, BORDER_LAYER, MP_LAYER, PLACE_LAYER]) await sdk.Map.setLayerVisibility({ layerName, visibility: v });
-        if (v) run();
-      }),
-      h('div', { style: 'margin-top:4px' }, 'Area: ', ui.area), h('div', { style: 'margin-top:4px' }, drawBtn, ' ', importBtn, ' ', clearPolyBtn, ' ', ui.sweepBtn, ' ', ui.pauseBtn, ' ', ui.nudgeBtn, ' zoom ', ui.zoomSweep), ui.sweepBar, ui.file, ui.scopeNote,
+    ui.sweepCtl = h('div', { style: 'margin-top:4px' }, ui.sweepBtn, ' ', ui.pauseBtn, ' ', ui.nudgeBtn, ' zoom ', ui.zoomSweep, ui.sweepBar);
+    ui.sweepHome = h('div', {}, ui.sweepCtl);
+    ui.sweepSlot = h('div');                       // holds the sweep controls while a sweep runs
+    const areaBox = section('Area and sweep', false,
+      h('div', { style: 'margin-top:4px' }, 'Area: ', ui.area),
+      h('div', { style: 'margin-top:4px' }, drawBtn, ' ', importBtn, ' ', clearPolyBtn), ui.sweepHome, ui.file,
       h('div', { style: 'margin-top:4px;font-size:12px' }, 'Split the selected area into cells of ', ui.splitKm, ' km ', splitBtn, ' ', h('label', {}, ui.splitReplace, ' replace the original')),
       h('div', { style: 'margin-top:4px' }, mkBtn('Fit area', () => fitAreas(areasForKey(), false)), ' ', mkBtn('Go to corner', () => fitAreas(areasForKey(), true)), ' ',
         mkBtn('Mark all unswept', async () => { [...state.polygons, ...state.managedAreas, ...(state.driveAreas || [])].forEach(a => { a.done = false; }); await drawScopeOutline(); saveResults(); })),
       ui.here,
       keep('showSections', mkCheck('Show section borders and names on the map', state.showSections, async v => { state.showSections = v; await drawBoundaries(); })),
       mkCheck('Skip sections already swept', state.skipDone, v => { state.skipDone = v; }),
+    );
+    const scanBox = section('Scan options and triggers', false,
       mkCheck('Limit to screen viewport (area scopes)', state.limitToViewport, v => { state.limitToViewport = v; run(); }),
       keep('loadMP', mkCheck('Include Waze map problems (shows WME\'s Map Problems layer so they load)', state.loadMP, async v => {
         state.loadMP = v;
@@ -3056,10 +3148,17 @@
       mkCheck('Keep results from earlier scans', state.accumulate, v => { state.accumulate = v; }),
       mkCheck('While editing, check only the roads you change (and those affected)', state.editFocus, v => { state.editFocus = v; }),
       h('div', { style: 'margin-top:4px' }, mkBtn('Use light settings (less lag)', () => useLightSettings())),
-      h('div', { style: 'margin-top:6px;font-weight:bold;font-size:12px' }, 'Categories'),
-      buildCategories(),
+    );
+    const checksBox = section('Checks (issue tick boxes)', false, buildCategories());
+    const roadsPane = h('div');
+    roadsPane.append(
+      mkCheck('Enabled', state.enabled, async v => {
+        state.enabled = v;
+        for (const layerName of [LAYER, HALO_LAYER, SCOPE_LAYER, BORDER_LAYER, MP_LAYER, PLACE_LAYER]) await sdk.Map.setLayerVisibility({ layerName, visibility: v });
+        if (v) run();
+      }),
       h('div', { style: 'margin-top:8px' }, ui.scanBtn, ' ', ui.recheckBtn, ' ', mkBtn('Clear Highlights', () => clearHighlights())),
-      ui.status, results, mpSection, appearance, debugBox,
+      ui.sweepSlot, ui.status, ui.scopeNote, results, areaBox, scanBox, checksBox, mpSection, appearance, debugBox,
     );
     const placesPane = buildPlacesUi();
     const tabs = h('div', { style: 'display:flex;gap:4px;margin:4px 0' });
