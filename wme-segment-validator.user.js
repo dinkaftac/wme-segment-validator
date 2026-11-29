@@ -6,7 +6,7 @@
 // @supportURL   https://github.com/dinkaftac/wme-segment-validator/issues
 // @updateURL    https://raw.githubusercontent.com/dinkaftac/wme-segment-validator/main/wme-segment-validator.user.js
 // @downloadURL  https://raw.githubusercontent.com/dinkaftac/wme-segment-validator/main/wme-segment-validator.user.js
-// @version      0.28.7
+// @version      0.28.8
 // @description  Segment validator: viewport / managed area / driven area / custom polygon (draw or shapefile), save-triggered re-checks, soft highlights under the roads, clickable error list. Official WME SDK only.
 // @match        https://www.waze.com/*/editor*
 // @match        https://beta.waze.com/*/editor*
@@ -23,7 +23,7 @@
 
   const ID = 'wme-segment-validator';
   const NAME = 'Segment Validator';
-  const VERSION = '0.28.7';
+  const VERSION = '0.28.8';
   const LAYER = 'segment-validator-highlights';
   const HALO_LAYER = 'segment-validator-current';   // halo behind the highlight for the focused segment
   const SCOPE_LAYER = 'segment-validator-scope';
@@ -1922,7 +1922,8 @@
   }
   async function refreshView() {
     state.view = visibleEntries();
-    await drawHighlights();
+    try { await drawHighlights(); }                 // a map drawing problem must not freeze the list
+    catch (e) { warnOnce('draw-highlights', e); }
     renderList();
     paintListWindowSoon();
   }
@@ -3241,11 +3242,6 @@
       if (cur) await drawHalo(cur);
     } catch (e) { warnOnce('redraw-shapes', e); }
   }
-  async function cleanup() {
-    offs.splice(0).forEach(off => { try { off(); } catch (e) { /* ignore */ } });
-    for (const layerName of [LAYER, HALO_LAYER, SCOPE_LAYER, BORDER_LAYER, MP_LAYER, PLACE_LAYER]) { try { await sdk.Map.removeLayer({ layerName }); } catch (e) { /* ignore */ } }
-  }
-
   async function init() {
     await sdk.Map.addLayer({
       layerName: BORDER_LAYER,
@@ -3335,7 +3331,9 @@
       if (state.sortBy !== 'distance') return;
       try { state.center = await sdk.Map.getMapCenter(); await refreshView(); } catch (e) { log.warn('distance refresh', e); }
     });
-    window.addEventListener('beforeunload', () => { cleanup(); });
+    // Never tear anything down here: "beforeunload" also fires when the reload or close is then cancelled (unsaved
+    // changes prompt), and the page removes layers and listeners by itself when it really goes.
+    window.addEventListener('beforeunload', () => log.info('page asked to close or reload'));
 
     if (state.restored) log.info(`restored from last session: ${state.restored.done} swept section(s), ${state.restored.issues} issue(s)${state.restored.partial ? ' (marks only: issue list was too big to save)' : ''}`);
     buildAreaSelect();
