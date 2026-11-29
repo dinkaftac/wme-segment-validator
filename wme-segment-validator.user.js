@@ -6,7 +6,7 @@
 // @supportURL   https://github.com/dinkaftac/wme-segment-validator/issues
 // @updateURL    https://raw.githubusercontent.com/dinkaftac/wme-segment-validator/main/wme-segment-validator.user.js
 // @downloadURL  https://raw.githubusercontent.com/dinkaftac/wme-segment-validator/main/wme-segment-validator.user.js
-// @version      0.28.6
+// @version      0.28.7
 // @description  Segment validator: viewport / managed area / driven area / custom polygon (draw or shapefile), save-triggered re-checks, soft highlights under the roads, clickable error list. Official WME SDK only.
 // @match        https://www.waze.com/*/editor*
 // @match        https://beta.waze.com/*/editor*
@@ -23,7 +23,7 @@
 
   const ID = 'wme-segment-validator';
   const NAME = 'Segment Validator';
-  const VERSION = '0.28.6';
+  const VERSION = '0.28.7';
   const LAYER = 'segment-validator-highlights';
   const HALO_LAYER = 'segment-validator-current';   // halo behind the highlight for the focused segment
   const SCOPE_LAYER = 'segment-validator-scope';
@@ -35,6 +35,15 @@
   // Three severity tiers, like the reference validators: red errors, amber warnings, blue notes.
   // Rules keep their finer 'sev' label; TIER folds it into one of the three tiers used for colour, order, list and filters.
   const PALETTE = { error: '#E00', warning: '#DA0', note: '#30E' };   // same colours as WME Validator (error red, warning yellow, note blue)
+  const LOOK_DEFAULTS = {     // how highlights are drawn; all of it can be changed under "Appearance"
+    hlStyle: 'outline',       // 'outline' = a line along each side, 'filled' = paint the whole road, 'none' = only the issue you jump to
+    hlPattern: 'solid',       // 'solid' | 'dash' | 'dot'
+    lineWidth: 3,             // outline thickness in pixels
+    extraWidth: 4,            // extra highlight width / space between the outline lines
+    layerOpacity: 1,
+    hlAbove: false,           // draw above the roads instead of below
+    colError: '#ee0000', colWarning: '#ddaa00', colNote: '#3300ee', colCurrent: '#00bcd4',
+  };
   const RANK = { error: 3, warning: 2, note: 1 };
   const SEV_NAME = { error: 'Errors', warning: 'Warnings', note: 'Notes' };
   const TIER = { error: 'error', warning: 'warning', topology: 'warning', info: 'note', note: 'note' };
@@ -72,10 +81,8 @@
     polygons: [],             // [{ geometry, name, bbox }] drawn or imported
     rules: {},
     abbrevPattern: '\\b(St|Rd|Ave|Blvd|Dr|Ln|Hwy|Jln)\\.(?=\\s|$)',
-    extraWidth: 4,
-    outlineOnly: true,        // draw a line along each side of a flagged road instead of painting over it
+    ...LOOK_DEFAULTS,
     nearMissM: 5,             // loose-end distance in metres (panel setting)
-    layerOpacity: 1,
     store: new Map(),         // segmentId -> { id, geometry, mid, rt, hits: [ruleId] }
     visited: new Set(),
     view: [],
@@ -205,9 +212,9 @@
       `UA: ${navigator.userAgent}`,
       `Zoom: ${zoom}`,
       `User: ${userLine}`,
-      `Highlight layer placed under native segments layer: ${state.underRoads}`,
+      `Highlight layer under native segments layer: ${state.underRoads}`,
       `Drive areas: source="${state.driveSource}" count=${state.driveAreas ? state.driveAreas.length : 'not loaded'}`,
-      `State: ${JSON.stringify({ enabled: state.enabled, autoMove: state.autoMove, autoSave: state.autoSave, accumulate: state.accumulate, skipDone: state.skipDone, scope: state.scope,
+      `State: ${JSON.stringify({ enabled: state.enabled, autoMove: state.autoMove, autoSave: state.autoSave, accumulate: state.accumulate, skipDone: state.skipDone, look: Object.fromEntries(Object.keys(LOOK_DEFAULTS).map(k => [k, state[k]])), scope: state.scope,
         limitToViewport: state.limitToViewport, managedAreasLoaded: state.managedAreas.length, polygons: state.polygons.length,
         stored: state.store.size, shown: state.view.length, enabledRules: Object.keys(state.rules).filter(k => state.rules[k]) })}`,
       '--- SDK API check ---', apiCheck(),
@@ -915,7 +922,7 @@
   const RESULTS_KEY = 'wme-segment-validator:results:v1';
   const PTAGS_KEY = 'wme-segment-validator:place-tags:v1';   // places you marked checked / closed / moved   // swept sections + issues found, kept across reloads
   const PERSIST = ['enabled', 'autoMove', 'highlightOnly', 'autoSave', 'accumulate', 'loadMP', 'limitToViewport', 'abbrevPattern',
-    'extraWidth', 'outlineOnly', 'nearMissM', 'layerOpacity', 'filterSev', 'filterRule', 'sortBy', 'hideVisited', 'zoomTo', 'selectOnJump', 'sweepZoom', 'bgEnabled', 'showSections', 'skipDone', 'placesOn', 'uiTab', 'pHideChecked', 'pSev', 'pRuleF', 'pMark', 'pSort', 'staleYears', 'mpHidden', 'verbose', 'editBox'];
+    'extraWidth', 'hlStyle', 'hlPattern', 'lineWidth', 'hlAbove', 'colError', 'colWarning', 'colNote', 'colCurrent', 'nearMissM', 'layerOpacity', 'filterSev', 'filterRule', 'sortBy', 'hideVisited', 'zoomTo', 'selectOnJump', 'sweepZoom', 'bgEnabled', 'showSections', 'skipDone', 'placesOn', 'uiTab', 'pHideChecked', 'pSev', 'pRuleF', 'pMark', 'pSort', 'staleYears', 'mpHidden', 'verbose', 'editBox'];
   let savedAreaKey = 'viewport';
   const kv = {
     get(k) { try { const t = localStorage.getItem(k); return t ? JSON.parse(t) : null; } catch (e) { return null; } },
@@ -926,6 +933,7 @@
     const sv = kv.get(SETTINGS_KEY);
     if (sv && typeof sv === 'object') {
       for (const k of PERSIST) if (k in sv && typeof sv[k] === typeof state[k]) state[k] = sv[k];
+      if (!('hlStyle' in sv) && sv.outlineOnly === false) state.hlStyle = 'filled';   // choice made in 0.28.6
       state.mpHidden = Array.isArray(state.mpHidden) ? state.mpHidden.filter(x => typeof x === 'string') : [];
       if (sv.rules && typeof sv.rules === 'object') for (const id of Object.keys(state.rules)) if (typeof sv.rules[id] === 'boolean') state.rules[id] = sv.rules[id];
       const cu = kv.get(PCUSTOM_KEY);
@@ -955,6 +963,11 @@
     state.layerOpacity = Math.min(1, Math.max(0.2, Number(state.layerOpacity) || 1));
     state.nearMissM = Math.min(30, Math.max(1, Number(state.nearMissM) || 5));
     state.extraWidth = Math.min(20, Math.max(0, Number(state.extraWidth) || 0));
+    state.lineWidth = Math.min(8, Math.max(1, Number(state.lineWidth) || LOOK_DEFAULTS.lineWidth));
+    if (!['outline', 'filled', 'none'].includes(state.hlStyle)) state.hlStyle = LOOK_DEFAULTS.hlStyle;
+    if (!['solid', 'dash', 'dot'].includes(state.hlPattern)) state.hlPattern = LOOK_DEFAULTS.hlPattern;
+    for (const k of ['colError', 'colWarning', 'colNote', 'colCurrent']) if (!/^#[0-9a-f]{6}$/i.test(state[k])) state[k] = LOOK_DEFAULTS[k];
+    applyColours();
     const polys = kv.get(POLY_KEY);
     const savedRes = kv.get(RESULTS_KEY);
     if (Array.isArray(polys)) polys.forEach(pl => { try { if (pl && pl.geometry && pl.geometry.coordinates) state.polygons.push(mkArea(pl.geometry, String(pl.name || 'Polygon'))); } catch (e) { /* skip bad entry */ } });
@@ -2589,7 +2602,7 @@
       for (const r of allPRules()) {
         const cb = h('input', { type: 'checkbox', checked: !!state.pRules[r.id] });
         cb.onchange = () => { state.pRules[r.id] = cb.checked; persistSoon(); if (cb.checked) scanPlaces(); else renderPlaces(); };
-        rulesList.append(h('label', { style: 'display:block;font-size:12px' }, cb, ' ', h('span', { textContent: '● ', style: `color:${PALETTE[TIER[r.sev]]}` }), (r.custom ? '★ ' : '') + r.label));
+        rulesList.append(h('label', { style: 'display:block;font-size:12px' }, cb, ' ', h('span', { textContent: '● ', className: `wsv-dot-${TIER[r.sev]}`, style: `color:${PALETTE[TIER[r.sev]]}` }), (r.custom ? '★ ' : '') + r.label));
         if (r.id === 'P_OLD_IMAGE') {
           const yrs = h('input', { type: 'number', min: 1, max: 30, step: 1, value: state.staleYears, style: 'width:44px' });
           yrs.onchange = () => { state.staleYears = Math.min(30, Math.max(1, Number(yrs.value) || 3)); yrs.value = state.staleYears; persistSoon(); if (state.pRules.P_OLD_IMAGE) scanPlaces(); };
@@ -2767,7 +2780,7 @@
         cb.onchange = () => { state.rules[r.id] = cb.checked; sync(); onRuleChange([r.id]); };
         boxes.push(cb);
         body.append(h('label', { style: 'display:block;font-size:12px' }, cb, ' ',
-          h('span', { textContent: '\u25CF ', style: `color:${PALETTE[TIER[r.sev]]}` }), r.label + (r.slow ? ' (slow)' : '')));
+          h('span', { textContent: '\u25CF ', className: `wsv-dot-${TIER[r.sev]}`, style: `color:${PALETTE[TIER[r.sev]]}` }), r.label + (r.slow ? ' (slow)' : '')));
         if (r.id === 'NEAR_MISS') {
           const nm = h('input', { type: 'number', min: 1, max: 30, step: 1, value: state.nearMissM, style: 'width:48px' });
           nm.onchange = () => { state.nearMissM = Math.min(30, Math.max(1, Number(nm.value) || 5)); nm.value = state.nearMissM; nmLogged.clear(); if (state.rules.NEAR_MISS) run(); };
@@ -2891,7 +2904,7 @@
       mkCheck('Hide visited', state.hideVisited, v => { state.hideVisited = v; refreshView(); }),
       mkCheck('Detailed issues (one per line, with a hint)', state.verbose, v => { state.verbose = v; persistSoon(); refreshView(); if (typeof renderPlaceList === 'function') renderPlaceList(); }),
       h('div', { style: 'font-size:11px;margin-top:4px' },
-        ...['error', 'warning', 'note'].map(k => h('span', { style: 'margin-right:10px' }, h('span', { textContent: '\u25CF ', style: `color:${PALETTE[k]}` }), SEV_NAME[k]))),
+        ...['error', 'warning', 'note'].map(k => h('span', { style: 'margin-right:10px' }, h('span', { textContent: '\u25CF ', className: `wsv-dot-${k}`, style: `color:${PALETTE[k]}` }), SEV_NAME[k]))),
       h('div', { style: 'margin-top:4px' }, mkBtn('\u25C0 Prev', () => step(-1)), ui.pos, mkBtn('Next \u25B6', () => step(1))),
       ui.list,
       h('div', { style: 'margin-top:4px;font-size:12px' }, 'Zoom to level ', zoomInput, ' (never zooms out)'),
@@ -2901,16 +2914,48 @@
           [e.id, e.sev, e.vis.join('|'), e.mid[0].toFixed(6), e.mid[1].toFixed(6)].join('\t')).join('\n')),
         ' ', mkBtn('Export CSV', exportCsv), ' ', mkBtn('Open in new tab', openListWindow)));
 
-    const widthInput = h('input', { type: 'number', min: 0, max: 20, value: state.extraWidth, style: 'width:48px' });
-    widthInput.onchange = async () => { state.extraWidth = Number(widthInput.value) || 0; await redrawShapes(); await sdk.Map.redrawLayer({ layerName: LAYER }); };
-    const opacity = h('input', { type: 'range', min: 0.2, max: 1, step: 0.05, value: state.layerOpacity });
-    opacity.oninput = () => { state.layerOpacity = Number(opacity.value); sdk.Map.setLayerOpacity({ layerName: LAYER, opacity: state.layerOpacity }); };
-    const appearance = section('Appearance', false,
-      mkCheck('Outline only (do not paint over the road)', state.outlineOnly, async v => {
-        state.outlineOnly = v; persistSoon(); await redrawShapes();
-        for (const layerName of [LAYER, HALO_LAYER]) await sdk.Map.redrawLayer({ layerName });
-      }),
-      h('div', { style: 'font-size:12px' }, 'Extra width (px) ', widthInput), h('div', { style: 'font-size:12px' }, 'Opacity ', opacity));
+    const look = h('div');                         // highlight preferences, so they can be kept apart from other scripts' highlights
+    const applyLook = async () => {
+      try {
+        applyColours(); persistSoon();
+        for (const k of ['error', 'warning', 'note']) root.querySelectorAll(`.wsv-dot-${k}`).forEach(d => { d.style.color = PALETTE[k]; });
+        await placeHighlights();
+        await sdk.Map.setLayerOpacity({ layerName: LAYER, opacity: state.layerOpacity });
+        await redrawShapes();
+        for (const layerName of [LAYER, HALO_LAYER, PLACE_LAYER]) await sdk.Map.redrawLayer({ layerName });
+        await refreshView();
+        if (typeof renderPlaceList === 'function') renderPlaceList();
+        paintEditBoxSoon();
+      } catch (e) { warnOnce('apply-look', e); }
+    };
+    const row = (label, control) => h('div', { style: 'font-size:12px;margin-top:3px' }, label, ' ', control);
+    const pick = (label, key, opts) => row(label, mkSelect(opts, String(state[key]), v => { state[key] = key === 'hlAbove' ? v === 'true' : v; applyLook(); }));
+    const num = (label, key, min, max) => {
+      const i = h('input', { type: 'number', min, max, value: state[key], style: 'width:48px' });
+      i.onchange = () => { state[key] = Math.min(max, Math.max(min, Number(i.value) || 0)); i.value = state[key]; applyLook(); };
+      return row(label, i);
+    };
+    const colour = (label, key) => {
+      const i = h('input', { type: 'color', value: state[key], style: 'width:34px;height:22px;padding:0;vertical-align:middle' });
+      i.onchange = () => { state[key] = i.value; applyLook(); };
+      return h('label', { style: 'display:inline-block;margin:0 8px 3px 0' }, i, ' ', label);
+    };
+    const buildLook = () => {
+      const opacity = h('input', { type: 'range', min: 0.2, max: 1, step: 0.05, value: state.layerOpacity, style: 'vertical-align:middle' });
+      opacity.oninput = () => { state.layerOpacity = Number(opacity.value); sdk.Map.setLayerOpacity({ layerName: LAYER, opacity: state.layerOpacity }); };
+      look.textContent = '';
+      look.append(
+        pick('Highlight style', 'hlStyle', [['outline', 'Outline (road stays visible)'], ['filled', 'Whole road'], ['none', 'None, only the issue I jump to']]),
+        pick('Line pattern', 'hlPattern', [['solid', 'Solid'], ['dash', 'Dashed'], ['dot', 'Dotted']]),
+        num('Outline thickness (px)', 'lineWidth', 1, 8),
+        num('Extra width (px)', 'extraWidth', 0, 20),
+        row('Opacity', opacity),
+        pick('Draw', 'hlAbove', [['false', 'Below the roads'], ['true', 'Above the roads']]),
+        h('div', { style: 'font-size:12px;margin-top:5px' }, colour('Errors', 'colError'), colour('Warnings', 'colWarning'), colour('Notes', 'colNote'), colour('Current issue', 'colCurrent')),
+        h('div', { style: 'margin-top:3px' }, mkBtn('Reset appearance', () => { Object.assign(state, LOOK_DEFAULTS); buildLook(); applyLook(); })));
+    };
+    buildLook();
+    const appearance = section('Appearance', false, look);
 
     ui.log = h('textarea', { readOnly: true, rows: 8, style: 'width:100%;box-sizing:border-box;font:11px monospace;white-space:pre' });
     ui.log.value = logBuf.join('\n');
@@ -3129,24 +3174,25 @@
     if (hiddenAt && Date.now() - hiddenAt > 20000 && !state.sweeping || (hiddenAt && state.sweepPaused)) nudgeMap('page visible again');
   });
 
-  async function placeBelowRoads() {
+  async function placeHighlights() {
     const names = [];
     for (const holder of [window.WME_LAYER_NAMES, sdk.Map && sdk.Map.WME_LAYER_NAMES]) if (holder && holder.SEGMENTS) names.push(holder.SEGMENTS);
     names.push('segments', 'roads');
     for (const layerName of names) {
       try {
         const z = await sdk.Map.getLayerZIndex({ layerName });
-        for (const own of [LAYER, HALO_LAYER]) await sdk.Map.setLayerZIndex({ layerName: own, zIndex: z - 1 });
+        const at = state.hlAbove ? z + 1 : z - 1, side = state.hlAbove ? 'above' : 'below';
+        for (const own of [LAYER, HALO_LAYER]) await sdk.Map.setLayerZIndex({ layerName: own, zIndex: at });
         for (const own of [BORDER_LAYER, SCOPE_LAYER]) { try { await sdk.Map.setLayerZIndex({ layerName: own, zIndex: z + 2 }); } catch (e2) { warnOnce('border-z', e2); } }   // borders above the roads so they are never hidden
-        state.underRoads = `yes (below "${layerName}", z=${z - 1})`;
-        return log.info(`highlight layers placed below "${layerName}" (z=${z})`);
+        state.underRoads = `${state.hlAbove ? 'no, drawn' : 'yes,'} ${side} "${layerName}" (z=${at})`;
+        return log.info(`highlight layers placed ${side} "${layerName}" (z=${z})`);
       } catch (e) { /* try next candidate */ }
     }
     state.underRoads = 'no (native segments layer name not found)';
-    log.warn('could not place highlights below the native segments layer; they will draw at the default z-index');
+    log.warn('could not position highlights against the native segments layer; they will draw at the default z-index');
   }
   const widthFor = (zoom, rt) => Math.max(5, (zoom - 8) * 1.1) * (WIDTH_FACTOR[rt] || 1) + state.extraWidth;
-  const OUTLINE_PX = 3;                              // thickness of each outline line
+  function applyColours() { Object.assign(PALETTE, { error: state.colError, warning: state.colWarning, note: state.colNote }); }
   function outlineRing(coords, halfM) {             // closed line running halfM metres either side of the road
     const [lon0, lat0] = coords[0], kx = 111320 * Math.cos(lat0 * Math.PI / 180), ky = 110540;
     const p = coords.map(c => [(c[0] - lon0) * kx, (c[1] - lat0) * ky])
@@ -3166,7 +3212,7 @@
     return [...left, ...right.reverse(), left[0]].map(q => [lon0 + q[0] / kx, lat0 + q[1] / ky]);
   }
   async function shaper(extraPx = 0) {              // geometry to draw for a listed road, at the present zoom
-    if (!state.outlineOnly) return e => e.geometry;
+    if (state.hlStyle === 'filled') return e => e.geometry;
     const zoom = await sdk.Map.getZoomLevel();
     return e => {
       const mPerPx = 156543.03392 * Math.cos(e.mid[1] * Math.PI / 180) / Math.pow(2, zoom);
@@ -3177,13 +3223,13 @@
   async function drawHighlights() {
     const shape = await shaper();
     await sdk.Map.removeAllFeaturesFromLayer({ layerName: LAYER });
-    const features = state.view.slice(0, MAX_DRAWN).sort((a, b) => RANK[a.sev] - RANK[b.sev]).map(e => ({   // worst last = drawn on top
+    const features = (state.hlStyle === 'none' ? [] : state.view.slice(0, MAX_DRAWN)).sort((a, b) => RANK[a.sev] - RANK[b.sev]).map(e => ({   // worst last = drawn on top
       type: 'Feature', id: e.id, geometry: shape(e),
       properties: { sev: e.sev, rt: e.rt, tip: `${SEV_NAME[e.sev]} #${e.id}: ${e.vis.map(id => RULE_BY_ID[id].label).join('; ')}` } }));
     if (features.length) await sdk.Map.addFeaturesToLayer({ layerName: LAYER, features });
   }
   async function drawHalo(e) {                      // marks the issue you jumped to
-    const shape = await shaper(OUTLINE_PX + 1);
+    const shape = await shaper(state.lineWidth + 1);
     await sdk.Map.removeAllFeaturesFromLayer({ layerName: HALO_LAYER });
     await sdk.Map.addFeatureToLayer({ layerName: HALO_LAYER, feature: { type: 'Feature', id: `cur-${e.id}`, geometry: shape(e), properties: { rt: e.rt } } });
   }
@@ -3233,22 +3279,28 @@
     });
     await sdk.Map.addLayer({
       layerName: HALO_LAYER,
-      styleContext: { getWidth: ({ feature, zoomLevel }) => (state.outlineOnly ? OUTLINE_PX : widthFor(zoomLevel, feature && feature.properties && feature.properties.rt) + 6) },
-      styleRules: [{ style: { strokeColor: '#00bcd4', strokeOpacity: 0.7, strokeWidth: '${getWidth}', strokeLinecap: 'round' } }],
+      styleContext: {
+        getWidth: ({ feature, zoomLevel }) => (state.hlStyle === 'filled' ? widthFor(zoomLevel, feature && feature.properties && feature.properties.rt) + 6 : state.lineWidth),
+        getColor: () => state.colCurrent,
+      },
+      styleRules: [{ style: { strokeColor: '${getColor}', strokeOpacity: 0.7, strokeWidth: '${getWidth}', strokeLinecap: 'round' } }],
     });
     await sdk.Map.addLayer({
       layerName: LAYER,
       styleContext: {
-        getWidth: ({ feature, zoomLevel }) => (state.outlineOnly ? OUTLINE_PX : widthFor(zoomLevel, feature && feature.properties && feature.properties.rt)),
+        getWidth: ({ feature, zoomLevel }) => (state.hlStyle === 'filled' ? widthFor(zoomLevel, feature && feature.properties && feature.properties.rt) : state.lineWidth),
+        getColor: ({ feature }) => PALETTE[feature && feature.properties && feature.properties.sev] || PALETTE.note,
+        getDash: () => state.hlPattern,
+        getCap: () => (state.hlPattern === 'solid' ? 'round' : 'butt'),
         getTip: ({ feature }) => (feature && feature.properties && feature.properties.tip) || '',
       },
       styleRules: [
-        { style: { strokeColor: PALETTE.note, strokeOpacity: 0.8, strokeWidth: '${getWidth}', strokeLinecap: 'round', fill: false, title: '${getTip}', graphicZIndex: 10 } },
-        { predicate: p => p.sev === 'warning', style: { strokeColor: PALETTE.warning, graphicZIndex: 20 } },
-        { predicate: p => p.sev === 'error', style: { strokeColor: PALETTE.error, graphicZIndex: 30 } },
+        { style: { strokeColor: '${getColor}', strokeOpacity: 0.8, strokeWidth: '${getWidth}', strokeLinecap: '${getCap}', strokeDashstyle: '${getDash}', fill: false, title: '${getTip}', graphicZIndex: 10 } },
+        { predicate: p => p.sev === 'warning', style: { graphicZIndex: 20 } },
+        { predicate: p => p.sev === 'error', style: { graphicZIndex: 30 } },
       ],
     });
-    await placeBelowRoads();
+    await placeHighlights();
     try {
       await sdk.Map.setLayerOpacity({ layerName: LAYER, opacity: state.layerOpacity });
       if (!state.enabled) for (const layerName of [LAYER, HALO_LAYER, SCOPE_LAYER, BORDER_LAYER, MP_LAYER, PLACE_LAYER]) await sdk.Map.setLayerVisibility({ layerName, visibility: false });
@@ -3278,7 +3330,7 @@
     on('wme-save-finished', p => onSaveFinished(p).catch(e => log.error('save handler failed', e)));
     on('wme-map-move-end', updateHere);
     on('wme-map-zoom-changed', updateHere);
-    on('wme-map-zoom-changed', debounce(() => { if (state.outlineOnly && !state.sweeping) redrawShapes(); }, 150));
+    on('wme-map-zoom-changed', debounce(() => { if (state.hlStyle !== 'filled' && !state.sweeping) redrawShapes(); }, 150));
     on('wme-map-move-end', async () => {
       if (state.sortBy !== 'distance') return;
       try { state.center = await sdk.Map.getMapCenter(); await refreshView(); } catch (e) { log.warn('distance refresh', e); }
