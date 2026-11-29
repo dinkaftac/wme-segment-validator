@@ -6,7 +6,7 @@
 // @supportURL   https://github.com/dinkaftac/wme-segment-validator/issues
 // @updateURL    https://raw.githubusercontent.com/dinkaftac/wme-segment-validator/main/wme-segment-validator.user.js
 // @downloadURL  https://raw.githubusercontent.com/dinkaftac/wme-segment-validator/main/wme-segment-validator.user.js
-// @version      0.28.8
+// @version      0.28.10
 // @description  Segment validator: viewport / managed area / driven area / custom polygon (draw or shapefile), save-triggered re-checks, soft highlights under the roads, clickable error list. Official WME SDK only.
 // @match        https://www.waze.com/*/editor*
 // @match        https://beta.waze.com/*/editor*
@@ -23,7 +23,7 @@
 
   const ID = 'wme-segment-validator';
   const NAME = 'Segment Validator';
-  const VERSION = '0.28.8';
+  const VERSION = '0.28.10';
   const LAYER = 'segment-validator-highlights';
   const HALO_LAYER = 'segment-validator-current';   // halo behind the highlight for the focused segment
   const SCOPE_LAYER = 'segment-validator-scope';
@@ -36,10 +36,10 @@
   // Rules keep their finer 'sev' label; TIER folds it into one of the three tiers used for colour, order, list and filters.
   const PALETTE = { error: '#E00', warning: '#DA0', note: '#30E' };   // same colours as WME Validator (error red, warning yellow, note blue)
   const LOOK_DEFAULTS = {     // how highlights are drawn; all of it can be changed under "Appearance"
-    hlStyle: 'outline',       // 'outline' = a line along each side, 'filled' = paint the whole road, 'none' = only the issue you jump to
+    hlStyle: 'filled',        // 'filled' = paint the whole road (lightest), 'outline' = a line along each side, 'none' = only the issue you jump to
     hlPattern: 'solid',       // 'solid' | 'dash' | 'dot'
     lineWidth: 3,             // outline thickness in pixels
-    extraWidth: 4,            // extra highlight width / space between the outline lines
+    extraWidth: 1,            // extra highlight width / space between the outline lines
     layerOpacity: 1,
     hlAbove: false,           // draw above the roads instead of below
     colError: '#ee0000', colWarning: '#ddaa00', colNote: '#3300ee', colCurrent: '#00bcd4',
@@ -66,12 +66,12 @@
     autoSave: true,           // validate edited segments after a successful save
     accumulate: true,
     scope: 'viewport',        // 'viewport' | 'area'
-    loadMP: true, mpSig: '', mpHidden: [PLACE_MP], mpSeen: {},
+    loadMP: false, mpSig: '', mpHidden: [PLACE_MP], mpSeen: {},
     areaKey: 'viewport',      // 'viewport' | 'managed:<i|all>' | 'drive:<i|all>' | 'custom:<i|all>'
     sweeping: false, sweepCancel: false, sweepPaused: false,
     sweepZoom: 14, bgEnabled: false, open: {}, areasReady: false,
     limitToViewport: true,
-    showSections: true,       // draw the borders + names of every imported / drawn section
+    showSections: false,      // draw the borders + names of every imported / drawn section
     placesOn: false, uiTab: 'roads', pHideChecked: false, pSev: 'all', pRuleF: 'all', pMark: 'all', pSort: 'sev', pQ: '', pCustom: [], staleYears: 3, pRules: {}, pstore: new Map(), pview: [], pCur: null, placeTags: {},
     skipDone: false,          // sweep only sections not yet swept this session
     managedAreaId: 'all',
@@ -90,6 +90,7 @@
     filterRule: 'all',
     sortBy: 'severity',
     hideVisited: false,
+    editFocus: true,          // the check after an edit covers only the roads edited and those affected, not every listed issue
     verbose: false,
     editBox: true,
     listLimit: PAGE,
@@ -114,7 +115,14 @@
     if (src === '[console]' && NOISE.test(args.map(fmt).join(' ').slice(0, 200))) return;
     logBuf.push(`[${new Date().toISOString().slice(11, 23)}] ${level.toUpperCase()} ${src} ${args.map(fmt).join(' ')}`);
     if (logBuf.length > LOG_MAX) logBuf.shift();
-    if (ui.log) { ui.log.value = logBuf.join('\n'); ui.log.scrollTop = ui.log.scrollHeight; }
+    if (!logTimer) logTimer = setTimeout(paintLog, 500);
+  }
+  let logTimer = 0;
+  function paintLog() {                             // rewriting the box on every line made a chatty console slow WME down
+    logTimer = 0;
+    const box = ui.log && ui.log.closest('details');
+    if (!box || !box.open) return;
+    ui.log.value = logBuf.join('\n'); ui.log.scrollTop = ui.log.scrollHeight;
   }
   const log = {};
   for (const lvl of ['info', 'warn', 'error']) {
@@ -214,7 +222,7 @@
       `User: ${userLine}`,
       `Highlight layer under native segments layer: ${state.underRoads}`,
       `Drive areas: source="${state.driveSource}" count=${state.driveAreas ? state.driveAreas.length : 'not loaded'}`,
-      `State: ${JSON.stringify({ enabled: state.enabled, autoMove: state.autoMove, autoSave: state.autoSave, accumulate: state.accumulate, skipDone: state.skipDone, look: Object.fromEntries(Object.keys(LOOK_DEFAULTS).map(k => [k, state[k]])), scope: state.scope,
+      `State: ${JSON.stringify({ enabled: state.enabled, autoMove: state.autoMove, autoSave: state.autoSave, accumulate: state.accumulate, skipDone: state.skipDone, editFocus: state.editFocus, look: Object.fromEntries(Object.keys(LOOK_DEFAULTS).map(k => [k, state[k]])), scope: state.scope,
         limitToViewport: state.limitToViewport, managedAreasLoaded: state.managedAreas.length, polygons: state.polygons.length,
         stored: state.store.size, shown: state.view.length, enabledRules: Object.keys(state.rules).filter(k => state.rules[k]) })}`,
       '--- SDK API check ---', apiCheck(),
@@ -590,12 +598,18 @@
     try { return (await dm.isDeleted({ dataModelName: 'segments', objectId: id })) === true; }
     catch (e) { return false; }                    // throws when WME does not hold the object at all: cannot tell
   }
+  let noUnsaved = false;                           // with nothing unsaved there cannot be deleted-but-unsaved roads
+  async function nothingUnsaved() {
+    try { return !!sdk.Editing && typeof sdk.Editing.getUnsavedChangesCount === 'function' && (await sdk.Editing.getUnsavedChangesCount()) === 0; }
+    catch (e) { return false; }
+  }
   async function getSegments() {
-    const all = await sdk.DataModel.Segments.getAll();
+    const [all, clean] = await Promise.all([sdk.DataModel.Segments.getAll(), nothingUnsaved()]);
+    noUnsaved = clean;
     const t0 = Date.now(), dead = new Set();
-    await pool(all, 64, async s => { if (await isDeletedSeg(s.id)) dead.add(s.id); });
+    if (!clean) await pool(all, 64, async s => { if (await isDeletedSeg(s.id)) dead.add(s.id); });
     deletedIds.clear(); dead.forEach(id => deletedIds.add(id));
-    if (!delTimed && all.length) { delTimed = true; log.info(`deleted-segment check: available=${typeof sdk.DataModel.isDeleted === 'function'} segments=${all.length} deleted=${dead.size} took=${Date.now() - t0}ms`); }
+    if (!delTimed && !clean && all.length) { delTimed = true; log.info(`deleted-segment check: available=${typeof sdk.DataModel.isDeleted === 'function'} segments=${all.length} deleted=${dead.size} took=${Date.now() - t0}ms`); }
     const sig = [...dead].sort((a, b) => a - b).join(',');
     if (sig !== delSeen) { delSeen = sig; log.info(`deleted but unsaved segments ignored: ${dead.size}${dead.size ? ` (${sig.slice(0, 300)})` : ''}`); }
     return dead.size ? all.filter(s => !dead.has(s.id)) : all;
@@ -632,7 +646,7 @@
       const absent = new Set();                      // listed on a node but not among the segments: drop the deleted ones
       nodes.forEach(n => (n.connectedSegmentIds || []).forEach(id => { if (!c.seg.has(id)) absent.add(id); }));
       const dead = new Set();
-      await pool([...absent], 64, async id => { if (deletedIds.has(id) || await isDeletedSeg(id)) dead.add(id); });
+      if (!noUnsaved) await pool([...absent], 64, async id => { if (deletedIds.has(id) || await isDeletedSeg(id)) dead.add(id); });
       if (dead.size) nodes.forEach(n => { const ids = n.connectedSegmentIds || [];
         if (ids.some(id => dead.has(id))) c.nodeRec.set(n.id, { id: n.id, connectedSegmentIds: ids.filter(id => !dead.has(id)) }); });
       if (!c.nodeApi) warnOnce('nodes-shape', 'Nodes.getAll gave no connectedSegmentIds: neighbour checks run on loaded segments only');
@@ -922,7 +936,7 @@
   const RESULTS_KEY = 'wme-segment-validator:results:v1';
   const PTAGS_KEY = 'wme-segment-validator:place-tags:v1';   // places you marked checked / closed / moved   // swept sections + issues found, kept across reloads
   const PERSIST = ['enabled', 'autoMove', 'highlightOnly', 'autoSave', 'accumulate', 'loadMP', 'limitToViewport', 'abbrevPattern',
-    'extraWidth', 'hlStyle', 'hlPattern', 'lineWidth', 'hlAbove', 'colError', 'colWarning', 'colNote', 'colCurrent', 'nearMissM', 'layerOpacity', 'filterSev', 'filterRule', 'sortBy', 'hideVisited', 'zoomTo', 'selectOnJump', 'sweepZoom', 'bgEnabled', 'showSections', 'skipDone', 'placesOn', 'uiTab', 'pHideChecked', 'pSev', 'pRuleF', 'pMark', 'pSort', 'staleYears', 'mpHidden', 'verbose', 'editBox'];
+    'editFocus', 'extraWidth', 'hlStyle', 'hlPattern', 'lineWidth', 'hlAbove', 'colError', 'colWarning', 'colNote', 'colCurrent', 'nearMissM', 'layerOpacity', 'filterSev', 'filterRule', 'sortBy', 'hideVisited', 'zoomTo', 'selectOnJump', 'sweepZoom', 'bgEnabled', 'showSections', 'skipDone', 'placesOn', 'uiTab', 'pHideChecked', 'pSev', 'pRuleF', 'pMark', 'pSort', 'staleYears', 'mpHidden', 'verbose', 'editBox'];
   let savedAreaKey = 'viewport';
   const kv = {
     get(k) { try { const t = localStorage.getItem(k); return t ? JSON.parse(t) : null; } catch (e) { return null; } },
@@ -1307,8 +1321,8 @@
   }
 
   const GONE_ZOOM = 16;                             // close enough that WME loads the roads on screen
-  async function dropGone() {                       // listed segments whose place is on screen and loaded, but which are not there any more (split, merged, deleted)
-    const [loading, zoom, ext, all] = await Promise.all([sdk.State.isMapLoading(), sdk.Map.getZoomLevel(), sdk.Map.getMapExtent(), getSegments()]);
+  async function dropGone(known) {                  // known = segments already read. Removes listed segments whose place is on screen and loaded, but which are not there any more (split, merged, deleted)
+    const [loading, zoom, ext, all] = await Promise.all([sdk.State.isMapLoading(), sdk.Map.getZoomLevel(), sdk.Map.getMapExtent(), known || getSegments()]);
     const dead = [...state.store.keys()].filter(id => deletedIds.has(id));   // known deleted: no need to be looking at it
     if (loading || zoom < GONE_ZOOM || !all.length) return forget(dead);
     const have = new Set(all.map(s => s.id));
@@ -1738,7 +1752,7 @@
       const out = await evaluate(sel.cands, ctx);
       if (mine !== token) return;
       commit(sel.cands, out);
-      await dropGone();
+      await dropGone(all);
       if (mine !== token) return;
       await refreshView();
       const sk = state.skip || {};
@@ -1797,10 +1811,21 @@
       const add = s => { if (s) targets.set(s.id, s); };
       for (const id of segIds) { const s = ctx.seg.get(id); if (s) { add(s); ends(s).forEach(n => at(ctx, n).forEach(add)); } else if (all.length) state.store.delete(id); }   // edited but gone: deleted / replaced
       for (const n of nodeIds) at(ctx, n).forEach(add);
-      for (const id of state.store.keys()) add(ctx.seg.get(id));   // listed issues that are loaded: re-check them; the others stay as they are
+      // Focused (default): besides the edited roads and their neighbours, only listed roads that were flagged against
+      // one of them. If WME names nothing, or an edited road is gone (deleted, split, merged), also what is on screen.
+      // Not focused: every listed road that is loaded. Anything not checked stays listed as it is.
+      const edited = new Set(segIds);
+      const unclear = (!segIds.length && !nodeIds.length) || segIds.some(id => !ctx.seg.has(id));
+      const ext = state.editFocus && unclear ? await sdk.Map.getMapExtent() : null;
+      for (const [id, e] of state.store) {
+        const s = ctx.seg.get(id);
+        if (!s) continue;
+        const related = Object.values(e.vs || {}).some(t => edited.has(t));
+        if (!state.editFocus || related || (ext && bboxHit(segBBox(s), ext))) add(s);
+      }
       const cands = [...targets.values()];
       if (cands.length) commit(cands, await evaluate(cands, ctx));
-      await dropGone();
+      await dropGone(all);
       await refreshView();
       saveResultsSoon();
       setStatus(`Edit check: ${cands.length} segments re-validated \u00B7 ${state.view.length} issues`);
@@ -1830,7 +1855,7 @@
       }
       const cands = [...targets.values()];
       commit(cands, await evaluate(cands, ctx));
-      await dropGone();
+      await dropGone(all);
       await refreshView();
       saveResultsSoon();
       setStatus(`Save check: ${cands.length} segments re-validated \u00B7 ${state.view.length} issues`);
@@ -1873,7 +1898,7 @@
         });
         const cands = here.map(e => ctx.seg.get(e.id)).filter(Boolean);
         if (cands.length) commit(cands, await evaluate(cands, ctx));
-        await dropGone();
+        await dropGone(all);
         for (const e of here) {
           queue.delete(e.id);
           if (!ctx.seg.has(e.id)) { if (state.store.has(e.id)) notFound++; else gone++; }
@@ -2069,7 +2094,7 @@
       const ctx = await buildContext(all);
       const s = ctx.seg.get(id);
       if (!s) {                                       // gone if its place is on screen and loaded; otherwise leave the entry alone
-        await dropGone();
+        await dropGone(all);
         if (!state.store.has(id)) setStatus(`#${id} no longer exists (split, merged or deleted): removed from the list`);
         return;
       }
@@ -2780,6 +2805,7 @@
         const cb = h('input', { type: 'checkbox', checked: state.rules[r.id] });
         cb.onchange = () => { state.rules[r.id] = cb.checked; sync(); onRuleChange([r.id]); };
         boxes.push(cb);
+        ruleBoxes[r.id] = cb;
         body.append(h('label', { style: 'display:block;font-size:12px' }, cb, ' ',
           h('span', { textContent: '\u25CF ', className: `wsv-dot-${TIER[r.sev]}`, style: `color:${PALETTE[TIER[r.sev]]}` }), r.label + (r.slow ? ' (slow)' : '')));
         if (r.id === 'NEAR_MISS') {
@@ -2808,6 +2834,9 @@
       }
     } catch (e) { warnOnce('mp-layer', e); }
   }
+  let useLightSettings = () => {};
+  const switches = {}, ruleBoxes = {};              // checkboxes the "light settings" button changes
+  const keep = (key, label) => { switches[key] = label.querySelector('input'); return label; };
   function buildUi(root) {
     ui.area = h('select', { style: 'max-width:100%' });
     ui.area.onchange = () => chooseArea(ui.area.value, true).catch(e => log.warn('area select', e));
@@ -2956,13 +2985,24 @@
         h('div', { style: 'margin-top:3px' }, mkBtn('Reset appearance', () => { Object.assign(state, LOOK_DEFAULTS); buildLook(); applyLook(); })));
     };
     buildLook();
+    useLightSettings = () => {
+      if (!window.confirm('Switch to light settings?\n\n'
+        + '\u2022 Highlight style: whole road, solid, below the roads (colours stay)\n'
+        + '\u2022 Off: section borders, Waze map problems, background map problem scan\n'
+        + '\u2022 Off: console capture in the debug log\n'
+        + '\u2022 Off: the slow rules "Loose end close to another road" and "Overlapping segments"')) return;
+      for (const cb of [...Object.values(switches), ruleBoxes.NEAR_MISS, ruleBoxes.OVERLAP]) if (cb && cb.checked) cb.click();   // runs each box's own handler
+      for (const k of ['hlStyle', 'hlPattern', 'extraWidth', 'hlAbove']) state[k] = LOOK_DEFAULTS[k];
+      buildLook(); applyLook(); persistSoon();
+      setStatus('Light settings on');
+    };
     const appearance = section('Appearance', false, look);
 
     ui.log = h('textarea', { readOnly: true, rows: 8, style: 'width:100%;box-sizing:border-box;font:11px monospace;white-space:pre' });
     ui.log.value = logBuf.join('\n');
     const debugBox = section('Debug log (copy instead of F12)', false,
-      mkCheck('Capture console warnings and errors', cap.on, v => { cap.on = v; applyCapture(); log.info(`capture warnings/errors: ${v}`); }),
-      mkCheck('...also log/info/debug (very noisy)', cap.verbose, v => { cap.verbose = v; applyCapture(); log.info(`capture verbose: ${v}`); }),
+      keep('capOn', mkCheck('Capture console warnings and errors', cap.on, v => { cap.on = v; applyCapture(); log.info(`capture warnings/errors: ${v}`); })),
+      keep('capVerbose', mkCheck('...also log/info/debug (very noisy)', cap.verbose, v => { cap.verbose = v; applyCapture(); log.info(`capture verbose: ${v}`); })),
       ui.log,
       mkCopyBtn('Copy log', () => logBuf.join('\n')), ' ',
       mkCopyBtn('Copy diagnostics', diagnostics), ' ',
@@ -2975,8 +3015,9 @@
     ui.mpList = h('div', { style: 'position:relative;max-height:260px;overflow:auto;font-size:12px;border:1px solid #ddd;margin-top:4px' });
     const mpSection = section('Map problems, background (unofficial)', false,
       h('div', { style: 'font-size:11px;color:#b26a00' }, 'Uses WME\'s own feature service, not the SDK. It can stop working after any WME update. The map does not move.'),
-      mkCheck('Enable this unofficial scan', state.bgEnabled, v => { state.bgEnabled = v; ui.bgBtn.disabled = !v; }),
+      keep('bgEnabled', mkCheck('Enable this unofficial scan', state.bgEnabled, v => { state.bgEnabled = v; ui.bgBtn.disabled = !v; })),
       h('div', { style: 'margin-top:4px' }, ui.bgBtn, ' (uses the selected area, or the screen)'), ui.bgBar, ui.bgStatus, ui.mpList);
+    debugBox.addEventListener('toggle', paintLog);
     root.addEventListener('change', persistSoon);
     root.addEventListener('input', persistSoon);
     const roadsPane = h('div');
@@ -2991,14 +3032,14 @@
       h('div', { style: 'margin-top:4px' }, mkBtn('Fit area', () => fitAreas(areasForKey(), false)), ' ', mkBtn('Go to corner', () => fitAreas(areasForKey(), true)), ' ',
         mkBtn('Mark all unswept', async () => { [...state.polygons, ...state.managedAreas, ...(state.driveAreas || [])].forEach(a => { a.done = false; }); await drawScopeOutline(); saveResults(); })),
       ui.here,
-      mkCheck('Show section borders and names on the map', state.showSections, async v => { state.showSections = v; await drawBoundaries(); }),
+      keep('showSections', mkCheck('Show section borders and names on the map', state.showSections, async v => { state.showSections = v; await drawBoundaries(); })),
       mkCheck('Skip sections already swept', state.skipDone, v => { state.skipDone = v; }),
       mkCheck('Limit to screen viewport (area scopes)', state.limitToViewport, v => { state.limitToViewport = v; run(); }),
-      mkCheck('Include Waze map problems (shows WME\'s Map Problems layer so they load)', state.loadMP, async v => {
+      keep('loadMP', mkCheck('Include Waze map problems (shows WME\'s Map Problems layer so they load)', state.loadMP, async v => {
         state.loadMP = v;
         if (v) await ensureMpLayer();
         run();
-      }),
+      })),
       (() => {
         ui.mpTypes = h('div');
         const box = rememberOpen(h('details', { style: 'margin:2px 0 4px 16px' }, h('summary', { textContent: 'Map problem types (tick = show)', style: 'cursor:pointer;font-size:12px' })), 'mp:types', false);
@@ -3013,6 +3054,8 @@
       mkCheck('Auto-scan on map move / zoom', state.autoMove, v => { state.autoMove = v; if (v) run(); }),
       mkCheck('Auto-scan on save \u26A1', state.autoSave, v => { state.autoSave = v; }),
       mkCheck('Keep results from earlier scans', state.accumulate, v => { state.accumulate = v; }),
+      mkCheck('While editing, check only the roads you change (and those affected)', state.editFocus, v => { state.editFocus = v; }),
+      h('div', { style: 'margin-top:4px' }, mkBtn('Use light settings (less lag)', () => useLightSettings())),
       h('div', { style: 'margin-top:6px;font-weight:bold;font-size:12px' }, 'Categories'),
       buildCategories(),
       h('div', { style: 'margin-top:8px' }, ui.scanBtn, ' ', ui.recheckBtn, ' ', mkBtn('Clear Highlights', () => clearHighlights())),
