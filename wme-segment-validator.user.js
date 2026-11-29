@@ -6,7 +6,7 @@
 // @supportURL   https://github.com/dinkaftac/wme-segment-validator/issues
 // @updateURL    https://raw.githubusercontent.com/dinkaftac/wme-segment-validator/main/wme-segment-validator.user.js
 // @downloadURL  https://raw.githubusercontent.com/dinkaftac/wme-segment-validator/main/wme-segment-validator.user.js
-// @version      0.28.4
+// @version      0.28.6
 // @description  Segment validator: viewport / managed area / driven area / custom polygon (draw or shapefile), save-triggered re-checks, soft highlights under the roads, clickable error list. Official WME SDK only.
 // @match        https://www.waze.com/*/editor*
 // @match        https://beta.waze.com/*/editor*
@@ -23,7 +23,7 @@
 
   const ID = 'wme-segment-validator';
   const NAME = 'Segment Validator';
-  const VERSION = '0.28.4';
+  const VERSION = '0.28.6';
   const LAYER = 'segment-validator-highlights';
   const HALO_LAYER = 'segment-validator-current';   // halo behind the highlight for the focused segment
   const SCOPE_LAYER = 'segment-validator-scope';
@@ -73,6 +73,7 @@
     rules: {},
     abbrevPattern: '\\b(St|Rd|Ave|Blvd|Dr|Ln|Hwy|Jln)\\.(?=\\s|$)',
     extraWidth: 4,
+    outlineOnly: true,        // draw a line along each side of a flagged road instead of painting over it
     nearMissM: 5,             // loose-end distance in metres (panel setting)
     layerOpacity: 1,
     store: new Map(),         // segmentId -> { id, geometry, mid, rt, hits: [ruleId] }
@@ -165,6 +166,7 @@
         'getLayerZIndex', 'setLayerZIndex', 'drawPolygon']],
       ['State', sdk.State, ['getUserInfo', 'isMapLoading']],
       ['DataModel.Segments', dm.Segments, ['getAll', 'getById', 'hasPermissions', 'isFromNodeInBigJunction', 'isToNodeInBigJunction', 'isContainedInBigJunction']],
+      ['DataModel', dm, ['isDeleted']],
       ['DataModel.Countries', dm.Countries, ['getTopCountry']],
       ['DataModel.Streets', dm.Streets, ['getAll', 'getById']],
       ['DataModel.Cities', dm.Cities, ['getAll', 'getById']],
@@ -456,6 +458,7 @@
     return others(c, s, s.fromNodeId).some(t => t.isDrivable && pairKey(t) === pairKey(s) && sameLvl(s, t) &&
       s.geometry.coordinates.every(p => distPointToLineM(p, t.geometry.coordinates) < 1.5));
   }
+  const against = (c, s, rule, t) => { if (c.vs) c.vs.set(`${s.id}:${rule}`, t.id); return true; };
   function alongOther(s, c) {                      // lies along another road without sharing its start: the road underneath is hidden
     if (!s.isDrivable || s.geometry.coordinates.length < 2 || !(s.length > 3)) return false;
     const co = s.geometry.coordinates, pts = [0.2, 0.35, 0.5, 0.65, 0.8].map(f => ptAt(co, f));
@@ -463,7 +466,7 @@
     for (const t of cand) {
       if (t.id === s.id || !t.isDrivable || !sameLvl(s, t) || t.geometry.coordinates.length < 2) continue;
       if (pairKey(t) === pairKey(s) && dupSeg(s, c)) continue;           // reported as a duplicate already
-      if (pts.filter(p => distPointToLineM(p, t.geometry.coordinates) < 2.5).length >= 4) return true;
+      if (pts.filter(p => distPointToLineM(p, t.geometry.coordinates) < 2.5).length >= 4) return against(c, s, 'OVERLAP_ALONG', t);
     }
     return false;
   }
@@ -475,7 +478,7 @@
       for (const t of near(c, p)) {
         if (t.id === s.id || !t.isDrivable || !sameLvl(s, t)) continue;
         const tc = t.geometry.coordinates;
-        for (const [tn, q] of [[t.fromNodeId, tc[0]], [t.toNodeId, tc[tc.length - 1]]]) if (tn !== nid && dM(p, q) < 0.5) return true;
+        for (const [tn, q] of [[t.fromNodeId, tc[0]], [t.toNodeId, tc[tc.length - 1]]]) if (tn !== nid && dM(p, q) < 0.5) return against(c, s, 'COINCIDENT_ENDS', t);
       }
     }
     return false;
@@ -493,7 +496,7 @@
       if (t.id === s.id || !t.isDrivable || !sameLvl(s, t) || t.geometry.coordinates.length < 2) continue;
       if (ends(s).some(n => n != null && ends(t).includes(n))) continue;
       const tc = t.geometry.coordinates;
-      for (let i = 1; i < co.length; i++) for (let j = 1; j < tc.length; j++) if (segX(co[i - 1], co[i], tc[j - 1], tc[j])) return true;
+      for (let i = 1; i < co.length; i++) for (let j = 1; j < tc.length; j++) if (segX(co[i - 1], co[i], tc[j - 1], tc[j])) return against(c, s, 'CROSS_NO_JUNCTION', t);
     }
     return false;
   }
@@ -570,8 +573,29 @@
   }
   const mpHide = k => state.mpHidden.includes(k);
   function mpSeenNote(k) { if (!(k in state.mpSeen)) { state.mpSeen[k] = 1; if (ui.mpTypes) renderMpTypes(); } }
+  // Roads you deleted, split or merged but have not saved yet can stay in WME's data. They must not be checked,
+  // and other roads must not be compared against them.
+  const deletedIds = new Set();                    // as found by the latest segment read
+  let delSeen = '', delTimed = false;
+  async function isDeletedSeg(id) {
+    const dm = sdk.DataModel;
+    if (typeof dm.isDeleted !== 'function') return false;
+    try { return (await dm.isDeleted({ dataModelName: 'segments', objectId: id })) === true; }
+    catch (e) { return false; }                    // throws when WME does not hold the object at all: cannot tell
+  }
+  async function getSegments() {
+    const all = await sdk.DataModel.Segments.getAll();
+    const t0 = Date.now(), dead = new Set();
+    await pool(all, 64, async s => { if (await isDeletedSeg(s.id)) dead.add(s.id); });
+    deletedIds.clear(); dead.forEach(id => deletedIds.add(id));
+    if (!delTimed && all.length) { delTimed = true; log.info(`deleted-segment check: available=${typeof sdk.DataModel.isDeleted === 'function'} segments=${all.length} deleted=${dead.size} took=${Date.now() - t0}ms`); }
+    const sig = [...dead].sort((a, b) => a - b).join(',');
+    if (sig !== delSeen) { delSeen = sig; log.info(`deleted but unsaved segments ignored: ${dead.size}${dead.size ? ` (${sig.slice(0, 300)})` : ''}`); }
+    return dead.size ? all.filter(s => !dead.has(s.id)) : all;
+  }
+
   async function buildContext(all, cands = all) {      // cands: the segments that will be checked; names are looked up for those only
-    const c = { seg: new Map(), nodes: new Map(), pairs: new Map(), streets: new Map(), cities: new Map(), states: new Map(), _grid: null };
+    const c = { seg: new Map(), nodes: new Map(), pairs: new Map(), streets: new Map(), cities: new Map(), states: new Map(), vs: new Map(), _grid: null };
     const streetIds = new Set();
     for (const s of all) {
       c.seg.set(s.id, s);
@@ -598,6 +622,12 @@
       const nodes = await sdk.DataModel.Nodes.getAll();
       nodes.forEach(n => c.nodeRec.set(n.id, n));
       c.nodeApi = nodes.length > 0 && nodes.some(n => Array.isArray(n.connectedSegmentIds));
+      const absent = new Set();                      // listed on a node but not among the segments: drop the deleted ones
+      nodes.forEach(n => (n.connectedSegmentIds || []).forEach(id => { if (!c.seg.has(id)) absent.add(id); }));
+      const dead = new Set();
+      await pool([...absent], 64, async id => { if (deletedIds.has(id) || await isDeletedSeg(id)) dead.add(id); });
+      if (dead.size) nodes.forEach(n => { const ids = n.connectedSegmentIds || [];
+        if (ids.some(id => dead.has(id))) c.nodeRec.set(n.id, { id: n.id, connectedSegmentIds: ids.filter(id => !dead.has(id)) }); });
       if (!c.nodeApi) warnOnce('nodes-shape', 'Nodes.getAll gave no connectedSegmentIds: neighbour checks run on loaded segments only');
     } catch (e) { warnOnce('nodes-getAll', e); }
     c.grid = () => { if (!c._grid) c._grid = buildGrid(all.filter(s => s.isDrivable)); return c._grid; };
@@ -885,7 +915,7 @@
   const RESULTS_KEY = 'wme-segment-validator:results:v1';
   const PTAGS_KEY = 'wme-segment-validator:place-tags:v1';   // places you marked checked / closed / moved   // swept sections + issues found, kept across reloads
   const PERSIST = ['enabled', 'autoMove', 'highlightOnly', 'autoSave', 'accumulate', 'loadMP', 'limitToViewport', 'abbrevPattern',
-    'extraWidth', 'nearMissM', 'layerOpacity', 'filterSev', 'filterRule', 'sortBy', 'hideVisited', 'zoomTo', 'selectOnJump', 'sweepZoom', 'bgEnabled', 'showSections', 'skipDone', 'placesOn', 'uiTab', 'pHideChecked', 'pSev', 'pRuleF', 'pMark', 'pSort', 'staleYears', 'mpHidden', 'verbose', 'editBox'];
+    'extraWidth', 'outlineOnly', 'nearMissM', 'layerOpacity', 'filterSev', 'filterRule', 'sortBy', 'hideVisited', 'zoomTo', 'selectOnJump', 'sweepZoom', 'bgEnabled', 'showSections', 'skipDone', 'placesOn', 'uiTab', 'pHideChecked', 'pSev', 'pRuleF', 'pMark', 'pSort', 'staleYears', 'mpHidden', 'verbose', 'editBox'];
   let savedAreaKey = 'viewport';
   const kv = {
     get(k) { try { const t = localStorage.getItem(k); return t ? JSON.parse(t) : null; } catch (e) { return null; } },
@@ -953,7 +983,7 @@
   function saveResults() {                          // swept sections (imported ones) + the issues found so far
     const done = state.polygons.filter(a => a.done).map(a => a.name);
     const seen = [...state.visited].filter(id => state.store.has(id));
-    let data = { v: 1, done, seen, store: [...state.store.values()].map(e => ({ id: e.id, geometry: e.geometry, mid: e.mid, rt: e.rt, hits: e.hits })) };
+    let data = { v: 1, done, seen, store: [...state.store.values()].map(e => ({ id: e.id, geometry: e.geometry, mid: e.mid, rt: e.rt, nd: e.nd, vs: e.vs, imp: e.imp, hits: e.hits })) };
     let txt = JSON.stringify(data);
     if (txt.length > 3.5e6) {                       // would not fit in browser storage: keep the marks, drop the issues, and say so
       data = { v: 1, done, store: [], marksOnly: true };
@@ -999,6 +1029,7 @@
     const rules = RULES.filter(r => !r.async && state.rules[r.id]);      // unticked rules are not evaluated at all
     const out = new Map();
     out.unknown = new Map();                       // segmentId -> what could not be verified this time (data not loaded)
+    out.ctx = ctx;
     let skipNb = 0, skipNm = 0;
     if (!mdLogged && cands.length) { mdLogged = true; log.info(`segment sample: id=${cands[0].id} modificationData=${fmt(cands[0].modificationData)} keys=${Object.keys(cands[0]).join(',')}`); }
     for (const s of cands) {
@@ -1008,7 +1039,7 @@
       if (!named) { skipNm++; if (nameSkips++ < 3) log.info(`names not resolved for #${s.id}: primaryStreetId=${s.primaryStreetId} alt=${(s.alternateStreetIds || []).join(',')} roadType=${s.roadType}`); }
       if (!full || !named) out.unknown.set(s.id, { nb: !full, nm: !named, connected: ends(s).some(n => degree(ctx, n) > 1) });
       for (const r of rules) {
-        if (!full && NEIGHBOUR_RULE(r)) continue;       // would report phantom dead ends / extra nodes while neighbours are still loading
+        if (!full && NEIGHBOUR_RULE(r) && !GEOM_RULES.has(r.id)) continue;   // would report phantom dead ends / extra nodes while neighbours are still loading
         if (!named && NAME_RULES.has(r.id)) continue;   // street or city record not loaded yet: unknown, not "missing"
         try { if (r.test(s, ctx)) hits.push(r.id); } catch (e) { warnOnce(r.id, e); }
       }
@@ -1229,26 +1260,48 @@
       } catch (e) { warnOnce('uturn-call', e); }
     });
   }
+  // rules that compare drawn lines only: what they find is valid even while some neighbours are not loaded
+  const GEOM_RULES = new Set(['OVERLAP_ALONG', 'COINCIDENT_ENDS', 'CROSS_NO_JUNCTION']);
+  function moved(old, s) {                          // the road differs from the one the old findings were made on
+    if (old.imp) return false;                      // imported from CSV: its stored line may be a stand-in
+    if (old.nd && String(old.nd) !== String(ends(s))) return true;
+    const a = old.geometry && old.geometry.coordinates, b = s.geometry.coordinates;
+    if (!a || a.length < 2 || b.length < 2) return false;
+    return a.some(p => distPointToLineM(p, b) > 0.3) || b.some(p => distPointToLineM(p, a) > 0.3);
+  }
   function commit(cands, out) {
     for (const s of cands) {
       let hits = out.get(s.id) || [];
       const old = state.store.get(s.id), un = out.unknown && out.unknown.get(s.id);
-      if (old && un) {                             // an issue that could not be re-verified stays listed: not loaded is not the same as fixed
+      const vs = {};
+      for (const id of hits) if (GEOM_RULES.has(id)) { const t = out.ctx.vs.get(`${s.id}:${id}`); if (t != null) vs[id] = t; }
+      if (old && un) {
+        const changed = moved(old, s);
         const kept = old.hits.filter(id => { const r = RULE_BY_ID[id];
-          return r && state.rules[id] && !(id === 'UNCONNECTED' && un.connected) && ((un.nb && (NEIGHBOUR_RULE(r) || id === 'SHORT')) || (un.nm && NAME_RULES.has(id))); });
-        hits = [...new Set([...hits, ...kept])];
+          if (!r || !state.rules[id] || hits.includes(id) || (id === 'UNCONNECTED' && un.connected)) return false;
+          if (un.nm && NAME_RULES.has(id)) return true;
+          if (!(un.nb && (NEIGHBOUR_RULE(r) || id === 'SHORT')) || changed) return false;
+          if (!GEOM_RULES.has(id)) return true;
+          const t = old.vs && old.vs[id];           // keep only while the other road cannot be looked at
+          const keep = old.imp || (t != null && !out.ctx.seg.has(t) && !deletedIds.has(t));
+          if (keep && t != null) vs[id] = t;
+          return keep; });
+        hits = [...hits, ...kept];
       }
-      if (hits.length) state.store.set(s.id, { id: s.id, geometry: s.geometry, mid: lineMidpoint(s.geometry.coordinates), rt: s.roadType, hits });
+      if (hits.length) state.store.set(s.id, { id: s.id, geometry: s.geometry, mid: lineMidpoint(s.geometry.coordinates), rt: s.roadType, nd: ends(s), vs, hits });
       else state.store.delete(s.id);
     }
   }
 
   const GONE_ZOOM = 16;                             // close enough that WME loads the roads on screen
   async function dropGone() {                       // listed segments whose place is on screen and loaded, but which are not there any more (split, merged, deleted)
-    const [loading, zoom, ext, all] = await Promise.all([sdk.State.isMapLoading(), sdk.Map.getZoomLevel(), sdk.Map.getMapExtent(), sdk.DataModel.Segments.getAll()]);
-    if (loading || zoom < GONE_ZOOM || !all.length) return 0;
+    const [loading, zoom, ext, all] = await Promise.all([sdk.State.isMapLoading(), sdk.Map.getZoomLevel(), sdk.Map.getMapExtent(), getSegments()]);
+    const dead = [...state.store.keys()].filter(id => deletedIds.has(id));   // known deleted: no need to be looking at it
+    if (loading || zoom < GONE_ZOOM || !all.length) return forget(dead);
     const have = new Set(all.map(s => s.id));
-    const gone = [...state.store.values()].filter(e => !have.has(e.id) && e.mid[0] >= ext[0] && e.mid[0] <= ext[2] && e.mid[1] >= ext[1] && e.mid[1] <= ext[3]).map(e => e.id);
+    return forget([...new Set([...dead, ...[...state.store.values()].filter(e => !have.has(e.id) && e.mid[0] >= ext[0] && e.mid[0] <= ext[2] && e.mid[1] >= ext[1] && e.mid[1] <= ext[3]).map(e => e.id)])]);
+  }
+  async function forget(gone) {
     for (const id of gone) { state.store.delete(id); state.visited.delete(id); if (state.currentId === id) state.currentId = null; }
     if (gone.length) {
       log.info(`removed ${gone.length} listed segment(s) that no longer exist: ${gone.slice(0, 20).join(',')}`);
@@ -1611,7 +1664,7 @@
       try { coords = JSON.parse(r[col.geometry]); } catch (e) { /* older CSV: no geometry */ }
       if (!Array.isArray(coords) || coords.length < 2) coords = [[lon - 0.00001, lat], [lon + 0.00001, lat]];   // short stand-in until the segment loads and is re-checked
       const rt = Number(r[col.road_type_id]);
-      state.store.set(id, { id, geometry: { type: 'LineString', coordinates: coords }, mid: [lon, lat], rt: Number.isFinite(rt) && r[col.road_type_id] !== '' ? rt : 1, hits });
+      state.store.set(id, { id, geometry: { type: 'LineString', coordinates: coords }, mid: [lon, lat], rt: Number.isFinite(rt) && r[col.road_type_id] !== '' ? rt : 1, imp: true, hits });
       added++;
     }
     log.info(`imported results CSV ${file.name}: ${added} issue(s), ${skipped} skipped`);
@@ -1657,7 +1710,7 @@
     ui.scanBtn.disabled = true;
     setStatus('Scanning...');
     try {
-      const [all, extent, center] = await Promise.all([sdk.DataModel.Segments.getAll(), sdk.Map.getMapExtent(), sdk.Map.getMapCenter()]);
+      const [all, extent, center] = await Promise.all([getSegments(), sdk.Map.getMapExtent(), sdk.Map.getMapCenter()]);
       if (mine !== token) return;
       state.center = center;
       if (!all.length) { log.info('scan: no segments loaded'); return setStatus('No segments loaded at this zoom. Zoom in or pan.'); }
@@ -1725,7 +1778,7 @@
     try {
       const segIds = [...liveSegs], nodeIds = [...liveNodes];
       liveSegs.clear(); liveNodes.clear();
-      const all = await sdk.DataModel.Segments.getAll();
+      const all = await getSegments();
       const ctx = await buildContext(all);
       const targets = new Map();
       const add = s => { if (s) targets.set(s.id, s); };
@@ -1752,7 +1805,7 @@
     if (!ids.length) return log.info('save finished: no edited segments recorded');
     setStatus(`Validating ${ids.length} saved segment(s)...`);
     try {
-      const all = await sdk.DataModel.Segments.getAll();
+      const all = await getSegments();
       const ctx = await buildContext(all);
       const targets = new Map();
       let missing = 0;
@@ -1798,7 +1851,7 @@
         setStatus(`Re-checking ${total - queue.size + 1}/${total} \u00B7 ${fixed} fixed so far`);
         await sdk.Map.setMapCenter({ lonLat: { lon: first.mid[0], lat: first.mid[1] }, zoomLevel: clampZoom(RECHECK_ZOOM) });
         await settle();
-        const [all, ext] = await Promise.all([sdk.DataModel.Segments.getAll(), sdk.Map.getMapExtent()]);
+        const [all, ext] = await Promise.all([getSegments(), sdk.Map.getMapExtent()]);
         const ctx = await buildContext(all);
         const onScreen = e => e.mid[0] >= ext[0] && e.mid[0] <= ext[2] && e.mid[1] >= ext[1] && e.mid[1] <= ext[3];
         const here = [...queue.values()].filter(e => {   // check every listed issue that is fully loaded on this screen in one go
@@ -1856,11 +1909,7 @@
   }
   async function refreshView() {
     state.view = visibleEntries();
-    await sdk.Map.removeAllFeaturesFromLayer({ layerName: LAYER });
-    const features = state.view.slice(0, MAX_DRAWN).sort((a, b) => RANK[a.sev] - RANK[b.sev]).map(e => ({   // worst last = drawn on top
-      type: 'Feature', id: e.id, geometry: e.geometry,
-      properties: { sev: e.sev, rt: e.rt, tip: `${SEV_NAME[e.sev]} #${e.id}: ${e.vis.map(id => RULE_BY_ID[id].label).join('; ')}` } }));
-    if (features.length) await sdk.Map.addFeaturesToLayer({ layerName: LAYER, features });
+    await drawHighlights();
     renderList();
     paintListWindowSoon();
   }
@@ -1986,8 +2035,7 @@
       } catch (err) { log.warn('setMapCenter failed', err); }
     }
     try {
-      await sdk.Map.removeAllFeaturesFromLayer({ layerName: HALO_LAYER });
-      await sdk.Map.addFeatureToLayer({ layerName: HALO_LAYER, feature: { type: 'Feature', id: `cur-${e.id}`, geometry: e.geometry, properties: { rt: e.rt } } });
+      await drawHalo(e);
     } catch (err) { log.warn('halo failed', err); }
     if (state.selectOnJump) {
       await waitMapIdle();
@@ -2003,7 +2051,7 @@
   async function recheckOne(id) {
     try {
       await waitMapIdle(3000);
-      const all = await sdk.DataModel.Segments.getAll();
+      const all = await getSegments();
       const ctx = await buildContext(all);
       const s = ctx.seg.get(id);
       if (!s) {                                       // gone if its place is on screen and loaded; otherwise leave the entry alone
@@ -2854,10 +2902,14 @@
         ' ', mkBtn('Export CSV', exportCsv), ' ', mkBtn('Open in new tab', openListWindow)));
 
     const widthInput = h('input', { type: 'number', min: 0, max: 20, value: state.extraWidth, style: 'width:48px' });
-    widthInput.onchange = async () => { state.extraWidth = Number(widthInput.value) || 0; await sdk.Map.redrawLayer({ layerName: LAYER }); };
+    widthInput.onchange = async () => { state.extraWidth = Number(widthInput.value) || 0; await redrawShapes(); await sdk.Map.redrawLayer({ layerName: LAYER }); };
     const opacity = h('input', { type: 'range', min: 0.2, max: 1, step: 0.05, value: state.layerOpacity });
     opacity.oninput = () => { state.layerOpacity = Number(opacity.value); sdk.Map.setLayerOpacity({ layerName: LAYER, opacity: state.layerOpacity }); };
     const appearance = section('Appearance', false,
+      mkCheck('Outline only (do not paint over the road)', state.outlineOnly, async v => {
+        state.outlineOnly = v; persistSoon(); await redrawShapes();
+        for (const layerName of [LAYER, HALO_LAYER]) await sdk.Map.redrawLayer({ layerName });
+      }),
       h('div', { style: 'font-size:12px' }, 'Extra width (px) ', widthInput), h('div', { style: 'font-size:12px' }, 'Opacity ', opacity));
 
     ui.log = h('textarea', { readOnly: true, rows: 8, style: 'width:100%;box-sizing:border-box;font:11px monospace;white-space:pre' });
@@ -2985,6 +3037,7 @@
     boxObs = new MutationObserver(() => { clearTimeout(t); t = setTimeout(() => { try { placeBox(); } catch (e) { warnOnce('edit-box', e); } }, 250); });
     boxObs.observe(panel, { childList: true, subtree: true });
   }
+  let lastWhy = '';
   async function paintEditBox() {
     const seq = ++boxSeq;
     try {
@@ -2995,7 +3048,7 @@
       const id = sel.ids[0], type = String(sel.objectType || '');
       let items = null, title = '';
       if (type === 'segment') {
-        const all = await sdk.DataModel.Segments.getAll();
+        const all = await getSegments();
         const seg = all.find(x => String(x.id) === String(id));
         if (!seg) { boxData = null; return placeBox(); }
         let ctx = await buildContext(all, [seg]);
@@ -3008,6 +3061,9 @@
         commit([seg], out);                          // same result in this box and in the list
         const hits = ((state.store.get(seg.id) || {}).hits || []).filter(h => state.rules[h]);
         if (JSON.stringify((state.store.get(seg.id) || {}).hits || []) !== before) { await refreshView(); saveResultsSoon(); }
+        const vs = (state.store.get(seg.id) || {}).vs || {};
+        const why = `selected #${seg.id}: hits=${hits.map(h => (vs[h] != null ? `${h}(against #${vs[h]})` : h)).join(' ') || 'none'} neighboursLoaded=${neighboursLoaded(seg, ctx)}`;
+        if (why !== lastWhy) { lastWhy = why; log.info(why); }
         items = hits.map(h => ({ label: RULE_BY_ID[h].label, hint: HINTS[h] || '', sev: TIER[RULE_BY_ID[h].sev] }));
         title = `Segment Validator: ${items.length ? items.length + ' issue' + (items.length > 1 ? 's' : '') : 'no issues found'}`;
       } else if (type === 'venue') {
@@ -3090,6 +3146,55 @@
     log.warn('could not place highlights below the native segments layer; they will draw at the default z-index');
   }
   const widthFor = (zoom, rt) => Math.max(5, (zoom - 8) * 1.1) * (WIDTH_FACTOR[rt] || 1) + state.extraWidth;
+  const OUTLINE_PX = 3;                              // thickness of each outline line
+  function outlineRing(coords, halfM) {             // closed line running halfM metres either side of the road
+    const [lon0, lat0] = coords[0], kx = 111320 * Math.cos(lat0 * Math.PI / 180), ky = 110540;
+    const p = coords.map(c => [(c[0] - lon0) * kx, (c[1] - lat0) * ky])
+      .filter((q, i, a) => !i || Math.hypot(q[0] - a[i - 1][0], q[1] - a[i - 1][1]) > 0.01);
+    if (p.length < 2) return null;
+    const nrm = i => { const dx = p[i + 1][0] - p[i][0], dy = p[i + 1][1] - p[i][1], l = Math.hypot(dx, dy); return [-dy / l, dx / l]; };
+    const left = [], right = [];
+    p.forEach((q, i) => {
+      const a = nrm(Math.max(0, i - 1)), b = nrm(Math.min(p.length - 2, i));
+      let mx = a[0] + b[0], my = a[1] + b[1];
+      const l = Math.hypot(mx, my);
+      if (l < 1e-6) { mx = a[0]; my = a[1]; } else { mx /= l; my /= l; }
+      const k = halfM / Math.max(0.35, mx * a[0] + my * a[1]);     // keep corners parallel, without long spikes on sharp bends
+      left.push([q[0] + mx * k, q[1] + my * k]);
+      right.push([q[0] - mx * k, q[1] - my * k]);
+    });
+    return [...left, ...right.reverse(), left[0]].map(q => [lon0 + q[0] / kx, lat0 + q[1] / ky]);
+  }
+  async function shaper(extraPx = 0) {              // geometry to draw for a listed road, at the present zoom
+    if (!state.outlineOnly) return e => e.geometry;
+    const zoom = await sdk.Map.getZoomLevel();
+    return e => {
+      const mPerPx = 156543.03392 * Math.cos(e.mid[1] * Math.PI / 180) / Math.pow(2, zoom);
+      const ring = outlineRing(e.geometry.coordinates, (widthFor(zoom, e.rt) / 2 + extraPx) * mPerPx);
+      return ring ? { type: 'LineString', coordinates: ring } : e.geometry;
+    };
+  }
+  async function drawHighlights() {
+    const shape = await shaper();
+    await sdk.Map.removeAllFeaturesFromLayer({ layerName: LAYER });
+    const features = state.view.slice(0, MAX_DRAWN).sort((a, b) => RANK[a.sev] - RANK[b.sev]).map(e => ({   // worst last = drawn on top
+      type: 'Feature', id: e.id, geometry: shape(e),
+      properties: { sev: e.sev, rt: e.rt, tip: `${SEV_NAME[e.sev]} #${e.id}: ${e.vis.map(id => RULE_BY_ID[id].label).join('; ')}` } }));
+    if (features.length) await sdk.Map.addFeaturesToLayer({ layerName: LAYER, features });
+  }
+  async function drawHalo(e) {                      // marks the issue you jumped to
+    const shape = await shaper(OUTLINE_PX + 1);
+    await sdk.Map.removeAllFeaturesFromLayer({ layerName: HALO_LAYER });
+    await sdk.Map.addFeatureToLayer({ layerName: HALO_LAYER, feature: { type: 'Feature', id: `cur-${e.id}`, geometry: shape(e), properties: { rt: e.rt } } });
+  }
+  async function redrawShapes() {                   // outlines are measured in screen pixels, so they follow the zoom
+    try {
+      if (!state.enabled) return;
+      await drawHighlights();
+      const cur = state.currentId != null && state.store.get(state.currentId);
+      if (cur) await drawHalo(cur);
+    } catch (e) { warnOnce('redraw-shapes', e); }
+  }
   async function cleanup() {
     offs.splice(0).forEach(off => { try { off(); } catch (e) { /* ignore */ } });
     for (const layerName of [LAYER, HALO_LAYER, SCOPE_LAYER, BORDER_LAYER, MP_LAYER, PLACE_LAYER]) { try { await sdk.Map.removeLayer({ layerName }); } catch (e) { /* ignore */ } }
@@ -3128,13 +3233,13 @@
     });
     await sdk.Map.addLayer({
       layerName: HALO_LAYER,
-      styleContext: { getWidth: ({ feature, zoomLevel }) => widthFor(zoomLevel, feature && feature.properties && feature.properties.rt) + 6 },
+      styleContext: { getWidth: ({ feature, zoomLevel }) => (state.outlineOnly ? OUTLINE_PX : widthFor(zoomLevel, feature && feature.properties && feature.properties.rt) + 6) },
       styleRules: [{ style: { strokeColor: '#00bcd4', strokeOpacity: 0.7, strokeWidth: '${getWidth}', strokeLinecap: 'round' } }],
     });
     await sdk.Map.addLayer({
       layerName: LAYER,
       styleContext: {
-        getWidth: ({ feature, zoomLevel }) => widthFor(zoomLevel, feature && feature.properties && feature.properties.rt),
+        getWidth: ({ feature, zoomLevel }) => (state.outlineOnly ? OUTLINE_PX : widthFor(zoomLevel, feature && feature.properties && feature.properties.rt)),
         getTip: ({ feature }) => (feature && feature.properties && feature.properties.tip) || '',
       },
       styleRules: [
@@ -3173,6 +3278,7 @@
     on('wme-save-finished', p => onSaveFinished(p).catch(e => log.error('save handler failed', e)));
     on('wme-map-move-end', updateHere);
     on('wme-map-zoom-changed', updateHere);
+    on('wme-map-zoom-changed', debounce(() => { if (state.outlineOnly && !state.sweeping) redrawShapes(); }, 150));
     on('wme-map-move-end', async () => {
       if (state.sortBy !== 'distance') return;
       try { state.center = await sdk.Map.getMapCenter(); await refreshView(); } catch (e) { log.warn('distance refresh', e); }
