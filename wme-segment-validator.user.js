@@ -6,7 +6,7 @@
 // @supportURL   https://github.com/dinkaftac/wme-segment-validator/issues
 // @updateURL    https://raw.githubusercontent.com/dinkaftac/wme-segment-validator/main/wme-segment-validator.user.js
 // @downloadURL  https://raw.githubusercontent.com/dinkaftac/wme-segment-validator/main/wme-segment-validator.user.js
-// @version      0.28.11
+// @version      0.29.0
 // @description  Segment validator: viewport / managed area / driven area / custom polygon (draw or shapefile), save-triggered re-checks, soft highlights under the roads, clickable error list. Official WME SDK only.
 // @match        https://www.waze.com/*/editor*
 // @match        https://beta.waze.com/*/editor*
@@ -23,7 +23,7 @@
 
   const ID = 'wme-segment-validator';
   const NAME = 'Segment Validator';
-  const VERSION = '0.28.11';
+  const VERSION = '0.29.0';
   const LAYER = 'segment-validator-highlights';
   const HALO_LAYER = 'segment-validator-current';   // halo behind the highlight for the focused segment
   const SCOPE_LAYER = 'segment-validator-scope';
@@ -99,6 +99,8 @@
     currentId: null,
     center: null,
     underRoads: null,         // result of placing the layer below the native segments layer
+    theme: 'auto',            // 'auto' (follow WME / device) | 'time' | 'day' | 'dark'
+    darkFrom: 19, darkTo: 7,  // hours used when theme = 'time'
   };
 
   // ------------------------------------------------------------------ log
@@ -936,13 +938,14 @@
   const RESULTS_KEY = 'wme-segment-validator:results:v1';
   const PTAGS_KEY = 'wme-segment-validator:place-tags:v1';   // places you marked checked / closed / moved   // swept sections + issues found, kept across reloads
   const PERSIST = ['enabled', 'autoMove', 'highlightOnly', 'autoSave', 'accumulate', 'loadMP', 'limitToViewport', 'abbrevPattern',
-    'editFocus', 'extraWidth', 'hlStyle', 'hlPattern', 'lineWidth', 'hlAbove', 'colError', 'colWarning', 'colNote', 'colCurrent', 'nearMissM', 'layerOpacity', 'filterSev', 'filterRule', 'sortBy', 'hideVisited', 'zoomTo', 'selectOnJump', 'sweepZoom', 'bgEnabled', 'showSections', 'skipDone', 'placesOn', 'uiTab', 'pHideChecked', 'pSev', 'pRuleF', 'pMark', 'pSort', 'staleYears', 'mpHidden', 'verbose', 'editBox'];
+    'editFocus', 'extraWidth', 'hlStyle', 'hlPattern', 'lineWidth', 'hlAbove', 'colError', 'colWarning', 'colNote', 'colCurrent', 'nearMissM', 'layerOpacity', 'filterSev', 'filterRule', 'sortBy', 'hideVisited', 'zoomTo', 'selectOnJump', 'sweepZoom', 'bgEnabled', 'showSections', 'skipDone', 'placesOn', 'uiTab', 'pHideChecked', 'pSev', 'pRuleF', 'pMark', 'pSort', 'staleYears', 'mpHidden', 'verbose', 'editBox', 'theme', 'darkFrom', 'darkTo'];
   let savedAreaKey = 'viewport';
   const kv = {
     get(k) { try { const t = localStorage.getItem(k); return t ? JSON.parse(t) : null; } catch (e) { return null; } },
     set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch (e) { warnOnce('settings-save', e); return false; } },
     del(k) { try { localStorage.removeItem(k); } catch (e) { /* ignore */ } },
   };
+  const clampHour = (v, dflt) => (Number.isFinite(Number(v)) ? Math.min(23, Math.max(0, Math.round(Number(v)))) : dflt);
   function loadSettings() {
     const sv = kv.get(SETTINGS_KEY);
     if (sv && typeof sv === 'object') {
@@ -973,6 +976,9 @@
     state.staleYears = Math.min(30, Math.max(1, Number(state.staleYears) || 3));
     const pt = kv.get(PTAGS_KEY); if (pt && typeof pt === 'object') state.placeTags = pt;
     state.zoomTo = Math.min(30, Math.max(1, Number(state.zoomTo) || 17));
+    if (!['auto', 'time', 'day', 'dark'].includes(state.theme)) state.theme = 'auto';
+    state.darkFrom = clampHour(state.darkFrom, 19);
+    state.darkTo = clampHour(state.darkTo, 7);
     state.sweepZoom = Math.min(17, Math.max(12, Number(state.sweepZoom) || 14));
     state.layerOpacity = Math.min(1, Math.max(0.2, Number(state.layerOpacity) || 1));
     state.nearMissM = Math.min(30, Math.max(1, Number(state.nearMissM) || 5));
@@ -1835,7 +1841,7 @@
   function renderRecent() {
     if (!recent.size) return;
     const collapsed = !!state.collapsed.edited;
-    const head = h('div', { style: 'position:sticky;top:0;z-index:1;background:#455a64;color:#fff;font-weight:bold;padding:3px 6px;cursor:pointer;' },
+    const head = h('div', { style: 'position:sticky;top:0;z-index:1;background:var(--wsv-group);color:#fff;font-weight:bold;padding:3px 6px;cursor:pointer;' },
       `${collapsed ? '\u25B6' : '\u25BC'} Just edited (${recent.size})`,
       h('span', { textContent: 'clear', title: 'Empty this group (the issue list stays)', style: 'float:right;font-weight:normal;text-decoration:underline',
         onclick: ev => { ev.stopPropagation(); recent.clear(); renderList(); } }));
@@ -1845,8 +1851,8 @@
     for (const r of [...recent.values()].reverse()) {
       const st = recentStatus(r);
       const text = `#${r.id}${r.conn ? ' (connected)' : ''} ${st.text}`;
-      const row = h('div', { title: text, style: `padding:3px 4px;border-left:6px solid ${st.colour};border-bottom:1px solid #eee;cursor:pointer;`
-        + (state.verbose ? '' : 'white-space:nowrap;overflow:hidden;text-overflow:ellipsis;') + (r.id === state.currentId ? 'background:#e3f2fd;' : '') },
+      const row = h('div', { title: text, style: `padding:3px 4px;border-left:6px solid ${st.colour};border-bottom:1px solid var(--wsv-line);cursor:pointer;`
+        + (state.verbose ? '' : 'white-space:nowrap;overflow:hidden;text-overflow:ellipsis;') + (r.id === state.currentId ? 'background:var(--wsv-sel);' : '') },
         h('b', { textContent: `${st.mark} `, style: `color:${st.colour}` }), text);
       row.dataset.recent = r.id;
       row.onclick = () => goRecent(r).catch(e => log.warn('open edited road', e));
@@ -2100,7 +2106,7 @@
       if (collapsed) continue;
       const counts = new Map();
       grp.forEach(e => e.vis.forEach(id => { if (TIER[RULE_BY_ID[id].sev] === sev) counts.set(id, (counts.get(id) || 0) + 1); }));
-      const chips = h('div', { style: 'padding:3px 4px;background:#fafafa;border-bottom:1px solid #eee' });
+      const chips = h('div', { style: 'padding:3px 4px;background:var(--wsv-sub);border-bottom:1px solid var(--wsv-line)' });
       [...counts].sort((a, b) => b[1] - a[1]).forEach(([id, c]) => {
         const chip = h('span', { textContent: `${RULE_BY_ID[id].label} ×${c}`, title: 'Click to filter by this rule',
           style: `display:inline-block;margin:1px 3px 1px 0;padding:0 6px;border:1px solid ${PALETTE[sev]};border-radius:9px;cursor:pointer;font-size:11px;` + (state.filterRule === id ? `background:${PALETTE[sev]};color:#fff;` : '') });
@@ -2115,13 +2121,13 @@
         row.dataset.id = e.id;
         const labels = e.vis.map(id => RULE_BY_ID[id].label);
         row.title = labels.join('\n');
-        row.style.cssText = `padding:3px 4px;border-left:6px solid ${PALETTE[sev]};border-bottom:1px solid #eee;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;` +
-          (state.visited.has(e.id) ? 'opacity:.55;' : '') + (e.id === state.currentId ? 'background:#e3f2fd;' : '');
+        row.style.cssText = `padding:3px 4px;border-left:6px solid ${PALETTE[sev]};border-bottom:1px solid var(--wsv-line);cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;` +
+          (state.visited.has(e.id) ? 'opacity:.55;' : '') + (e.id === state.currentId ? 'background:var(--wsv-sel);' : '');
         const dist = state.sortBy === 'distance' && e.dist != null ? `  · ${fmtDist(e.dist)}` : '';
         if (state.verbose) {
           row.style.whiteSpace = 'normal'; row.style.overflow = 'visible';
           row.append(h('div', { textContent: `#${e.id}${dist}`, style: 'font-weight:bold' }));
-          for (const id of e.vis) row.append(h('div', { textContent: `\u2022 ${RULE_BY_ID[id].label}${HINTS[id] ? ' \u2014 ' + HINTS[id] : ''}`, style: 'font-size:12px;margin-left:6px;color:#333' }));
+          for (const id of e.vis) row.append(h('div', { textContent: `\u2022 ${RULE_BY_ID[id].label}${HINTS[id] ? ' \u2014 ' + HINTS[id] : ''}`, style: 'font-size:12px;margin-left:6px;color:var(--wsv-text)' }));
         } else row.textContent = `#${e.id}  ${labels.join(' \u00B7 ')}${dist}`;
         row.onclick = () => goTo(e);
         ui.list.append(row);
@@ -2253,7 +2259,7 @@
     if (!ui.mpTypes) return;
     const keys = [...new Set([...Object.keys(state.mpSeen), ...state.mpHidden])].sort();
     ui.mpTypes.textContent = '';
-    if (!keys.length) ui.mpTypes.append(h('div', { textContent: 'Types appear here after the first scan that sees map problems.', style: 'font-size:12px;color:#777' }));
+    if (!keys.length) ui.mpTypes.append(h('div', { textContent: 'Types appear here after the first scan that sees map problems.', style: 'font-size:12px;color:var(--wsv-muted)' }));
     for (const k of keys) {
       const cb = h('input', { type: 'checkbox', checked: !mpHide(k) });
       cb.onchange = () => { state.mpHidden = cb.checked ? state.mpHidden.filter(x => x !== k) : [...new Set([...state.mpHidden, k])]; persistSoon(); renderMp(); run(); };
@@ -2271,11 +2277,11 @@
     ui.mpList.textContent = '';
     const counts = {};
     pts.forEach(o => { const n = mpName(o); counts[n] = (counts[n] || 0) + 1; });
-    ui.mpList.append(h('div', { style: 'padding:3px 4px;background:#fafafa;border-bottom:1px solid #eee;font-size:11px', textContent:
+    ui.mpList.append(h('div', { style: 'padding:3px 4px;background:var(--wsv-sub);border-bottom:1px solid var(--wsv-line);font-size:11px', textContent:
       `${pts.length} open map problems` + (pts.length ? ': ' + Object.entries(counts).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${k} ×${v}`).join(', ') : '') }));
     pts.sort((a, b) => String(mpName(a)).localeCompare(mpName(b)) || a.id - b.id).slice(0, 500).forEach(o => {
       const row = h('div', { textContent: `#${o.id}  ${mpName(o)}`, title: 'Click to go there',
-        style: 'padding:3px 4px;border-left:6px solid #E00;border-bottom:1px solid #eee;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis' });
+        style: 'padding:3px 4px;border-left:6px solid #E00;border-bottom:1px solid var(--wsv-line);cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis' });
       row.onclick = async () => {
         if (state.highlightOnly) return;
         try {
@@ -2401,7 +2407,10 @@
     if (rebuild || !d.getElementById('wmesv-root')) {
       d.title = 'Segment Validator list';
       d.head.textContent = ''; d.body.textContent = '';
-      d.head.append(mk('style', { textContent: 'body{font:13px system-ui,sans-serif;margin:0}#bar{position:sticky;top:0;z-index:2;background:#fff;padding:8px;border-bottom:1px solid #ddd;display:flex;gap:8px;align-items:center;flex-wrap:wrap}table{border-collapse:collapse;width:100%}th{position:sticky;top:46px;background:#f3f3f3;cursor:pointer;text-align:left;padding:4px 8px;border-bottom:1px solid #ccc;user-select:none}td{padding:3px 8px;border-bottom:1px solid #eee}tr.r{cursor:pointer}tr.r:hover{background:#eef6ff}.sev{display:inline-block;font-weight:bold;color:#fff;border-radius:3px;padding:1px 6px}' }));
+      d.documentElement.className = 'wsv-win';
+      d.documentElement.dataset.wsvTheme = themeName();
+      d.head.append(mk('style', { textContent: THEME_CSS }));
+      d.head.append(mk('style', { textContent: 'body{font:13px system-ui,sans-serif;margin:0}#bar{position:sticky;top:0;z-index:2;background:var(--wsv-card);padding:8px;border-bottom:1px solid var(--wsv-border);display:flex;gap:8px;align-items:center;flex-wrap:wrap}table{border-collapse:collapse;width:100%}th{position:sticky;top:46px;background:var(--wsv-sub);cursor:pointer;text-align:left;padding:4px 8px;border-bottom:1px solid var(--wsv-border);user-select:none}td{padding:3px 8px;border-bottom:1px solid var(--wsv-line)}tr.r{cursor:pointer}tr.r:hover{background:var(--wsv-hover)}.sev{display:inline-block;font-weight:bold;color:#fff;border-radius:3px;padding:1px 6px}input,button{background:var(--wsv-btn);color:var(--wsv-text);border:1px solid var(--wsv-border);border-radius:5px;padding:3px 8px}' }));
       const inp = mk('input', { placeholder: 'Filter text...', value: lwFilter });
       inp.style.width = '220px';
       inp.oninput = () => { lwFilter = inp.value.toLowerCase(); paintListWindow(); };
@@ -2412,7 +2421,7 @@
         mk('div', { id: 'bar' }, mk('b', { id: 'wmesv-count' }), inp,
           mk('button', { textContent: 'Refresh', onclick: () => paintListWindow() }),
           mk('button', { textContent: 'Export CSV', onclick: exportCsv }),
-          mk('span', { textContent: 'Click a row to jump to it in the editor. Updates after each scan.', style: 'color:#777' })),
+          mk('span', { textContent: 'Click a row to jump to it in the editor. Updates after each scan.', style: 'color:var(--wsv-muted)' })),
         mk('table', {}, mk('thead', {}, tr), mk('tbody', { id: 'wmesv-body' }))));
     }
     const sevRank = r => (r.severity === 'Map problem' ? 0 : RANK[Object.keys(SEV_NAME).find(k => SEV_NAME[k].startsWith(r.severity))] || 0);
@@ -2612,10 +2621,10 @@
     const keep = ui.pList.scrollTop;
     ui.pList.textContent = '';
     const icons = { checked: '✓', closed: '✗', moved: '→' };
-    if (!v.length) ui.pList.append(h('div', { textContent: state.pstore.size ? 'Nothing matches the filters above.' : 'No issues found (or not scanned yet).', style: 'padding:8px;color:#777' }));
+    if (!v.length) ui.pList.append(h('div', { textContent: state.pstore.size ? 'Nothing matches the filters above.' : 'No issues found (or not scanned yet).', style: 'padding:8px;color:var(--wsv-muted)' }));
     for (const e of v.slice(0, 300)) {
       const tag = state.placeTags[e.id];
-      const row = h('div', { style: `padding:4px 6px;border-left:6px solid ${tag ? '#9e9e9e' : PALETTE[e.sev]};border-bottom:1px solid #ddd;cursor:pointer;` + (e.id === state.pCur ? 'background:#e3f2fd;' : '') + (tag ? 'opacity:.65;' : '') });
+      const row = h('div', { style: `padding:4px 6px;border-left:6px solid ${tag ? '#9e9e9e' : PALETTE[e.sev]};border-bottom:1px solid var(--wsv-border);cursor:pointer;` + (e.id === state.pCur ? 'background:var(--wsv-sel);' : '') + (tag ? 'opacity:.65;' : '') });
       const head = h('div', { style: 'display:flex;gap:4px;align-items:center' });
       const open = state.verbose || pAllOpen || pOpen.has(e.id);
       const arrow = h('button', { textContent: `${open ? '▾' : '▸'} ${e.vis.length}`, title: open ? 'Hide the issue tags' : 'Show the issue tags', style: `font-size:11px;padding:0 5px;color:#fff;background:${PALETTE[e.sev]};border:0;border-radius:3px;cursor:pointer` });
@@ -2634,7 +2643,7 @@
       row.onclick = () => goToPlace(e);
       ui.pList.append(row);
     }
-    if (v.length > 300) ui.pList.append(h('div', { textContent: `Showing the first 300 of ${v.length}. Narrow with the filters, or Export CSV for all.`, style: 'padding:4px;color:#777' }));
+    if (v.length > 300) ui.pList.append(h('div', { textContent: `Showing the first 300 of ${v.length}. Narrow with the filters, or Export CSV for all.`, style: 'padding:4px;color:var(--wsv-muted)' }));
     ui.pList.scrollTop = keep;
   }
   function refreshPlaceRuleFilter() {                // rule dropdown with live counts (counts ignore the rule filter itself)
@@ -2707,10 +2716,10 @@
     return true;
   }
   function buildPlacesUi() {
-    ui.pStatus = h('div', { style: 'margin:4px 0;color:#555;font-size:12px;min-height:18px' });
-    ui.pPos = h('div', { style: 'font-size:12px;margin-top:4px;color:#333' });
-    ui.pList = h('div', { style: 'position:relative;height:380px;min-height:120px;resize:vertical;overflow:auto;font-size:12px;border:1px solid #ccc;margin-top:4px;background:#fafafa' });
-    const rulesBox = rememberOpen(h('details', { style: 'margin-top:4px' }, h('summary', { textContent: 'Place rules', style: 'cursor:pointer;font-weight:bold' })), 'places:rules', false);
+    ui.pStatus = h('div', { style: 'margin:4px 0;color:var(--wsv-muted);font-size:12px;min-height:18px' });
+    ui.pPos = h('div', { style: 'font-size:12px;margin-top:4px;color:var(--wsv-text)' });
+    ui.pList = h('div', { style: 'position:relative;height:380px;min-height:120px;resize:vertical;overflow:auto;font-size:12px;border:1px solid var(--wsv-border);margin-top:4px;background:var(--wsv-sub)' });
+    const rulesBox = rememberOpen(h('details', { className: 'wsv-card' }, h('summary', { textContent: 'Place rules', style: 'cursor:pointer;font-weight:bold' })), 'places:rules', false);
     const rulesList = h('div');
     const fillRules = () => {
       rulesList.textContent = '';
@@ -2729,11 +2738,11 @@
     rulesBox.append(rulesList);
 
     // ---- custom checks editor
-    const cbox = rememberOpen(h('details', { style: 'margin-top:4px' }, h('summary', { textContent: 'Custom checks (regex)', style: 'cursor:pointer;font-weight:bold' })), 'places:custom', false);
+    const cbox = rememberOpen(h('details', { className: 'wsv-card' }, h('summary', { textContent: 'Custom checks (regex)', style: 'cursor:pointer;font-weight:bold' })), 'places:custom', false);
     const clist = h('div', { style: 'margin:4px 0' });
     const fillCustom = () => {
       clist.textContent = '';
-      if (!state.pCustom.length) clist.append(h('div', { textContent: 'None yet.', style: 'color:#777;font-size:12px' }));
+      if (!state.pCustom.length) clist.append(h('div', { textContent: 'None yet.', style: 'color:var(--wsv-muted);font-size:12px' }));
       for (const c of state.pCustom) {
         const del = h('button', { textContent: '✕', title: 'Delete this check', style: 'padding:0 5px;margin-left:4px' });
         del.onclick = () => {
@@ -2743,9 +2752,9 @@
           renderPlaces();
         };
         const fl = (CFIELDS.find(f => f[0] === c.field) || [, c.field])[1];
-        clist.append(h('div', { style: 'font-size:12px;border-bottom:1px solid #eee;padding:2px 0' },
+        clist.append(h('div', { style: 'font-size:12px;border-bottom:1px solid var(--wsv-line);padding:2px 0' },
           h('b', { textContent: `★ ${c.label}` }), del,
-          h('div', { textContent: `${fl} ${(COPS.find(o => o[0] === c.op) || [, c.op])[1]}${c.pattern && (c.op === 'matches' || c.op === 'nomatch') ? ` /${c.pattern}/${c.caseSensitive ? '' : 'i'}` : ''} · ${SEVWORD[TIER[c.sev]]}`, style: 'color:#666;font-size:11px;word-break:break-all' })));
+          h('div', { textContent: `${fl} ${(COPS.find(o => o[0] === c.op) || [, c.op])[1]}${c.pattern && (c.op === 'matches' || c.op === 'nomatch') ? ` /${c.pattern}/${c.caseSensitive ? '' : 'i'}` : ''} · ${SEVWORD[TIER[c.sev]]}`, style: 'color:var(--wsv-muted);font-size:11px;word-break:break-all' })));
       }
     };
     fillCustom();
@@ -2755,7 +2764,7 @@
     const fPat = h('input', { type: 'text', placeholder: 'Regex, e.g. ^\\d+[A-Z]?$', style: 'width:100%;box-sizing:border-box;font-family:monospace' });
     const fSev = mkSelect([['warning', 'Warning'], ['error', 'Error'], ['note', 'Note']], 'warning', () => {});
     const fCase = h('input', { type: 'checkbox' });
-    const fOut = h('div', { style: 'font-size:12px;color:#555;margin-top:3px;word-break:break-word;min-height:16px' });
+    const fOut = h('div', { style: 'font-size:12px;color:var(--wsv-muted);margin-top:3px;word-break:break-word;min-height:16px' });
     const fPre = mkSelect(CPRESETS.map((p, i) => [String(i), p[0]]), '0', i => {
       const p = CPRESETS[Number(i)];
       if (!p || !p[1]) return;
@@ -2786,7 +2795,7 @@
           if (state.placesOn) scanPlaces(); else setPStatus('Check added. Tick "Check places" to use it.');
         }, { style: 'font-weight:bold' })),
       fOut,
-      h('div', { textContent: 'Regex is JavaScript style. "Wrong format" ignores empty values; use "is empty" for missing ones. Custom checks run on the same scan and show with ★.', style: 'font-size:11px;color:#777;margin-top:3px' }));
+      h('div', { textContent: 'Regex is JavaScript style. "Wrong format" ignores empty values; use "is empty" for missing ones. Custom checks run on the same scan and show with ★.', style: 'font-size:11px;color:var(--wsv-muted);margin-top:3px' }));
     fPat.disabled = false;
 
     // ---- filters
@@ -2802,22 +2811,92 @@
       state.pSev = 'all'; state.pRuleF = 'all'; state.pMark = 'all'; state.pSort = 'sev'; state.pQ = '';
       sevSel.value = 'all'; markSel.value = 'all'; sortSel.value = 'sev'; q.value = ''; persistSoon(); renderPlaces();
     });
-    const filters = h('div', { style: 'margin-top:6px;padding:4px;border:1px solid #ddd;background:#fff' },
+    const filters = h('div', { className: 'wsv-card' },
       h('div', { textContent: 'Filter the list (also filters the map dots)', style: 'font-weight:bold;font-size:12px' }),
       fl('Severity', sevSel), fl('Marked', markSel), fl('Sort', sortSel),
       h('div', {}, fl('Rule', ui.pRuleSel)), h('div', {}, q, ' ', reset, ' ',
         mkBtn('Expand all', () => { pAllOpen = true; renderPlaceList(); }), ' ', mkBtn('Collapse all', () => { pAllOpen = false; pOpen.clear(); renderPlaceList(); })));
 
-    return h('div', {},
+    const placeCard = h('div', { className: 'wsv-card' },
       mkCheck('Check places (adds a place scan to every scan and sweep)', state.placesOn, async v => {
         state.placesOn = v;
         if (v) await scanPlaces(); else { await sdk.Map.removeAllFeaturesFromLayer({ layerName: PLACE_LAYER }); setPStatus('Place check off'); }
       }),
-      h('div', { style: 'font-size:11px;color:#777' }, 'Uses the Area chosen in the Roads tab. G opens Google Maps for you to look at reviews and photos; ⚑ marks a place checked, closed or moved.'),
-      rulesBox, cbox,
+      h('div', { style: 'font-size:11px;color:var(--wsv-muted)' }, 'Uses the Area chosen in the Roads tab. G opens Google Maps for you to look at reviews and photos; ⚑ marks a place checked, closed or moved.'),
       h('div', { style: 'margin-top:6px' }, mkBtn('Scan places', () => { if (!state.placesOn) return setPStatus('Tick "Check places" first.'); scanPlaces(); }, { style: 'font-weight:bold' }), ' ',
         mkBtn('Export CSV', exportPlacesCsv), ' ', mkBtn('Probe suggestions', () => probeSuggestions().catch(e => log.error('probe failed', e)), { title: 'Logs what the SDK offers as edit suggestions, for checking whether Google place suggestions are included' })),
-      filters, ui.pStatus, ui.pPos, ui.pList);
+    );
+    return h('div', {}, placeCard, rulesBox, cbox, filters, ui.pStatus, ui.pPos, ui.pList);
+  }
+
+  // ------------------------------------------------------------------ theme (day / dark)
+  // All panel colours are CSS variables; switching theme only changes data-wsv-theme on our own elements.
+  const THEME_SEL = ':is(.wsv, #wmesv-edit-box, .wsv-win)';
+  const THEME_CSS = `
+${THEME_SEL} { color-scheme: light;
+  --wsv-bg:#fff; --wsv-card:#fff; --wsv-sub:#f7f8fa; --wsv-text:#1f2328; --wsv-muted:#656b73; --wsv-border:#d5d7db; --wsv-line:#eaecef;
+  --wsv-btn:#fff; --wsv-hover:#eef4fc; --wsv-sel:#e3f2fd; --wsv-accent:#0b5cbd; --wsv-warn:#a35f00; --wsv-track:#e0e0e0; --wsv-group:#455a64; }
+${THEME_SEL}[data-wsv-theme="dark"] { color-scheme: dark;
+  --wsv-bg:#202124; --wsv-card:#292a2e; --wsv-sub:#242529; --wsv-text:#e8eaed; --wsv-muted:#a3a8b0; --wsv-border:#46494f; --wsv-line:#383a40;
+  --wsv-btn:#34363b; --wsv-hover:#3f4248; --wsv-sel:#1d3b5c; --wsv-accent:#1565c0; --wsv-warn:#ffb74d; --wsv-track:#45474d; --wsv-group:#546e7a; }
+.wsv { background:var(--wsv-bg); color:var(--wsv-text); font-family:Rubik, "Open Sans", system-ui, sans-serif; font-size:12px; border-radius:8px; padding:6px; }
+.wsv-head { display:flex; justify-content:space-between; align-items:flex-start; gap:8px; background:var(--wsv-accent); color:#fff; border-radius:8px; padding:9px 10px 12px; font-size:13px; font-weight:bold; }
+.wsv-ver { font-size:10px; font-weight:normal; opacity:.85; }
+.wsv .wsv-card { background:var(--wsv-card); border:1px solid var(--wsv-border); border-radius:8px; padding:8px 10px; margin-top:8px; }
+.wsv summary { color:var(--wsv-text); }
+.wsv label { color:var(--wsv-text); font-weight:500; margin-bottom:2px; }
+.wsv button { background:var(--wsv-btn); color:var(--wsv-text); border:1px solid var(--wsv-border); border-radius:5px; padding:3px 8px; margin-bottom:2px; font:inherit; cursor:pointer; }
+.wsv button:hover:not(:disabled) { background:var(--wsv-hover); }
+.wsv button:disabled { opacity:.5; cursor:default; }
+.wsv :is(select, textarea, input:not([type=checkbox]):not([type=radio]):not([type=range]):not([type=color]):not([type=file])) { background:var(--wsv-btn); color:var(--wsv-text); border:1px solid var(--wsv-border); border-radius:5px; padding:2px 4px; font-weight:normal; }
+.wsv input:is([type=checkbox], [type=radio], [type=range]) { accent-color:var(--wsv-accent); }
+.wsv input:disabled { opacity:.5; }
+.wsv-tabs { display:flex; gap:4px; margin-top:8px; }
+.wsv .wsv-tabs button { flex:1; padding:4px 0; font-weight:bold; }
+.wsv .wsv-tabs button.on { background:var(--wsv-accent); border-color:var(--wsv-accent); color:#fff; }
+.wsv[data-wsv-theme="dark"] [class^="wsv-dot-"] { filter:brightness(1.35) drop-shadow(0 0 1px rgba(255,255,255,.7)); }
+.wsv-win { background:var(--wsv-bg); color:var(--wsv-text); }
+`;
+  const darkMedia = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
+  function wantDark() {
+    if (state.theme === 'dark') return true;
+    if (state.theme === 'day') return false;
+    if (state.theme === 'time') {
+      const now = new Date().getHours(), a = state.darkFrom, b = state.darkTo;
+      return a < b ? now >= a && now < b : a > b && (now >= a || now < b);     // the second form runs past midnight
+    }
+    // auto: WME's own theme (or a dark-mode script) wins; otherwise follow the device
+    const wz = document.documentElement.getAttribute('wz-theme') || (document.body && document.body.getAttribute('wz-theme'));
+    if (wz === 'dark' || wz === 'light') return wz === 'dark';
+    return !!(darkMedia && darkMedia.matches);
+  }
+  const themeName = () => (wantDark() ? 'dark' : 'day');
+  let panelRoot = null;
+  function applyTheme() {
+    const name = themeName();
+    for (const el of [panelRoot, document.getElementById('wmesv-edit-box')]) if (el) el.dataset.wsvTheme = name;
+    try { if (listWin && !listWin.closed) listWin.document.documentElement.dataset.wsvTheme = name; } catch (e) { warnOnce('theme-window', e); }
+  }
+  function initTheme() {
+    if (!document.getElementById('wmesv-theme')) document.head.append(h('style', { id: 'wmesv-theme', textContent: THEME_CSS }));
+    if (darkMedia && darkMedia.addEventListener) darkMedia.addEventListener('change', applyTheme);
+    const watch = new MutationObserver(applyTheme);
+    for (const el of [document.documentElement, document.body]) watch.observe(el, { attributes: true, attributeFilter: ['wz-theme'] });
+    setInterval(applyTheme, 60000);                  // for the "by time of day" choice
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) applyTheme(); });
+  }
+  function buildThemeSetting() {
+    const hour = key => {
+      const sel = mkSelect(Array.from({ length: 24 }, (_, i) => [String(i), `${String(i).padStart(2, '0')}:00`]), String(state[key]),
+        v => { state[key] = Number(v); persistSoon(); applyTheme(); });
+      return sel;
+    };
+    const times = h('div', { style: 'margin-top:5px' }, 'Dark from ', hour('darkFrom'), ' to ', hour('darkTo'));
+    const showTimes = () => { times.style.display = state.theme === 'time' ? '' : 'none'; };
+    const pick = mkSelect([['auto', 'Auto (follow WME / device)'], ['time', 'Auto by time of day'], ['day', '☀ Day'], ['dark', '☾ Dark']], state.theme,
+      v => { state.theme = v; persistSoon(); showTimes(); applyTheme(); });
+    showTimes();
+    return h('div', { className: 'wsv-card' }, h('label', { style: 'display:block' }, 'Theme: ', pick), times);
   }
 
   // ------------------------------------------------------------------- UI
@@ -2866,7 +2945,7 @@
     };
     return b;
   };
-  const section = (title, open, ...kids) => rememberOpen(h('details', { style: 'margin-top:8px' }, h('summary', { textContent: title, style: 'cursor:pointer;font-weight:bold' }), ...kids), `sec:${title}`, open);
+  const section = (title, open, ...kids) => rememberOpen(h('details', { className: 'wsv-card' }, h('summary', { textContent: title, style: 'cursor:pointer;font-weight:bold' }), ...kids), `sec:${title}`, open);
 
   function onRuleChange(changed) {                  // instant re-render from cache; slow rules need a fresh scan
     if (changed.some(id => state.rules[id])) {       // a newly ticked rule has no stored results yet: check what is loaded again
@@ -2929,7 +3008,7 @@
   function buildUi(root) {
     ui.area = h('select', { style: 'max-width:100%' });
     ui.area.onchange = () => chooseArea(ui.area.value, true).catch(e => log.warn('area select', e));
-    ui.scopeNote = h('div', { style: 'font-size:11px;color:#b26a00' });
+    ui.scopeNote = h('div', { style: 'font-size:11px;color:var(--wsv-warn)' });
     ui.here = h('div', { style: 'font-size:12px;font-weight:bold;margin-top:4px' });
     const drawBtn = mkBtn('Draw', async () => {
       setStatus('Draw the polygon on the map...');
@@ -3000,14 +3079,14 @@
       if (state.sweepPaused) setStatus('Pausing after the current screen...');
     }, { disabled: true });
     ui.nudgeBtn = mkBtn('Refresh map', () => nudgeMap('button'));
-    ui.sweepBar = h('div', { style: 'height:6px;background:#e0e0e0;border-radius:3px;margin:4px 0;overflow:hidden' }, h('div', { style: 'height:6px;width:0;background:#1e88e5' }));
+    ui.sweepBar = h('div', { style: 'height:6px;background:var(--wsv-track);border-radius:3px;margin:4px 0;overflow:hidden' }, h('div', { style: 'height:6px;width:0;background:var(--wsv-accent)' }));
     ui.scanBtn = mkBtn('Scan Now', () => scan({ force: true }).catch(onScanError), { style: 'font-weight:bold;padding:3px 10px' });
     ui.recheckBtn = mkBtn('Re-check list', () => recheckList().catch(e => { log.error('re-check failed', e); setStatus('Re-check error, copy the debug log'); }),
       { title: 'Visit every listed issue and check it again. Fixed ones are removed, the rest stay.' });
-    ui.status = h('div', { style: 'margin:6px 0;color:#555;font-size:12px;min-height:30px' });
+    ui.status = h('div', { style: 'margin:6px 0;color:var(--wsv-muted);font-size:12px;min-height:30px' });
 
     ui.pos = h('span', { style: 'font-size:12px;margin:0 6px' });
-    ui.list = h('div', { style: 'position:relative;height:360px;overflow:auto;font-size:12px;border:1px solid #ddd;margin-top:4px' });   // fixed height: the panel below never shifts
+    ui.list = h('div', { style: 'position:relative;height:360px;overflow:auto;font-size:12px;border:1px solid var(--wsv-border);margin-top:4px' });   // fixed height: the panel below never shifts
     const zoomInput = h('input', { type: 'number', min: 1, max: 30, value: state.zoomTo, style: 'width:48px' });
     zoomInput.onchange = () => { state.zoomTo = Number(zoomInput.value) || 17; };
     const filters = h('div', { style: 'margin-top:4px' },
@@ -3102,11 +3181,11 @@
       mkBtn('Reset saved settings', () => { kv.del(SETTINGS_KEY); kv.del(POLY_KEY); kv.del(RESULTS_KEY); clearTimeout(persistTimer); persistTimer = 0; state.areasReady = false; setStatus('Saved settings cleared. Reload the page to start from defaults.'); }));
 
     ui.bgBtn = mkBtn('Scan map problems', () => bgScan().catch(e => { log.error('bgScan', e); bg.running = false; }), { disabled: !state.bgEnabled });
-    ui.bgBar = h('div', { style: 'height:6px;background:#e0e0e0;border-radius:3px;margin:4px 0;overflow:hidden' }, h('div', { style: 'height:6px;width:0;background:#E00' }));
-    ui.bgStatus = h('div', { style: 'font-size:12px;color:#555' });
-    ui.mpList = h('div', { style: 'position:relative;max-height:260px;overflow:auto;font-size:12px;border:1px solid #ddd;margin-top:4px' });
+    ui.bgBar = h('div', { style: 'height:6px;background:var(--wsv-track);border-radius:3px;margin:4px 0;overflow:hidden' }, h('div', { style: 'height:6px;width:0;background:#E00' }));
+    ui.bgStatus = h('div', { style: 'font-size:12px;color:var(--wsv-muted)' });
+    ui.mpList = h('div', { style: 'position:relative;max-height:260px;overflow:auto;font-size:12px;border:1px solid var(--wsv-border);margin-top:4px' });
     const mpSection = section('Map problems, background (unofficial)', false,
-      h('div', { style: 'font-size:11px;color:#b26a00' }, 'Uses WME\'s own feature service, not the SDK. It can stop working after any WME update. The map does not move.'),
+      h('div', { style: 'font-size:11px;color:var(--wsv-warn)' }, 'Uses WME\'s own feature service, not the SDK. It can stop working after any WME update. The map does not move.'),
       keep('bgEnabled', mkCheck('Enable this unofficial scan', state.bgEnabled, v => { state.bgEnabled = v; ui.bgBtn.disabled = !v; })),
       h('div', { style: 'margin-top:4px' }, ui.bgBtn, ' (uses the selected area, or the screen)'), ui.bgBar, ui.bgStatus, ui.mpList);
     debugBox.addEventListener('toggle', paintLog);
@@ -3151,31 +3230,36 @@
     );
     const checksBox = section('Checks (issue tick boxes)', false, buildCategories());
     const roadsPane = h('div');
-    roadsPane.append(
+    const mainCard = h('div', { className: 'wsv-card' },
       mkCheck('Enabled', state.enabled, async v => {
         state.enabled = v;
         for (const layerName of [LAYER, HALO_LAYER, SCOPE_LAYER, BORDER_LAYER, MP_LAYER, PLACE_LAYER]) await sdk.Map.setLayerVisibility({ layerName, visibility: v });
         if (v) run();
       }),
       h('div', { style: 'margin-top:8px' }, ui.scanBtn, ' ', ui.recheckBtn, ' ', mkBtn('Clear Highlights', () => clearHighlights())),
-      ui.sweepSlot, ui.status, ui.scopeNote, results, areaBox, scanBox, checksBox, mpSection, appearance, debugBox,
+      ui.sweepSlot,
     );
+    roadsPane.append(mainCard, ui.status, ui.scopeNote, results, areaBox, scanBox, checksBox, mpSection, appearance, debugBox);
     const placesPane = buildPlacesUi();
-    const tabs = h('div', { style: 'display:flex;gap:4px;margin:4px 0' });
+    const tabs = h('div', { className: 'wsv-tabs' });
     const tabBtns = {};
     const setTab = id => {
       state.uiTab = id;
       roadsPane.style.display = id === 'roads' ? '' : 'none';
       placesPane.style.display = id === 'places' ? '' : 'none';
-      for (const k of Object.keys(tabBtns)) tabBtns[k].style.cssText = `flex:1;padding:3px 0;font-weight:bold;cursor:pointer;border:1px solid #888;border-radius:4px;${k === id ? 'background:#1e88e5;color:#fff;' : 'background:#f5f5f5;'}`;
+      for (const k of Object.keys(tabBtns)) tabBtns[k].classList.toggle('on', k === id);
       persistSoon();
     };
     for (const [id, label] of [['roads', 'Roads'], ['places', 'Places']]) { tabBtns[id] = h('button', { textContent: label }); tabBtns[id].onclick = () => setTab(id); tabs.append(tabBtns[id]); }
-    root.append(h('b', { textContent: NAME }), tabs, roadsPane, placesPane);
+    panelRoot = root;
+    root.classList.add('wsv');
+    root.append(h('div', { className: 'wsv-head' }, h('span', { textContent: NAME }), h('span', { className: 'wsv-ver', textContent: `v${VERSION}` })),
+      buildThemeSetting(), tabs, roadsPane, placesPane);
     setTab(state.uiTab);
+    applyTheme();
   }
   function floatingRoot() {
-    const box = h('div', { style: 'position:fixed;bottom:40px;left:10px;z-index:9999;max-height:85vh;overflow:auto;background:#fff;border:1px solid #888;border-radius:6px;padding:8px;font:12px sans-serif;width:320px' });
+    const box = h('div', { style: 'position:fixed;bottom:40px;left:10px;z-index:9999;max-height:85vh;overflow:auto;border:1px solid #888;border-radius:6px;padding:8px;font:12px sans-serif;width:320px' });
     document.body.append(box);
     return box;
   }
@@ -3199,7 +3283,8 @@
     if (old) old.remove();
     const box = document.createElement('div');
     box.id = BOX_ID; box.dataset.key = boxData.key;
-    box.style.cssText = 'margin:6px 0;padding:6px 8px;border:1px solid #ddd;border-left:5px solid ' + boxData.color + ';border-radius:4px;background:#fffdf5;font-size:12px;line-height:1.4';
+    box.dataset.wsvTheme = themeName();
+    box.style.cssText = 'margin:6px 0;padding:6px 8px;border:1px solid var(--wsv-border);border-left:5px solid ' + boxData.color + ';border-radius:6px;background:var(--wsv-card);color:var(--wsv-text);font-size:12px;line-height:1.4';
     const t = document.createElement('div');
     t.textContent = boxData.title; t.style.cssText = 'font-weight:bold;margin-bottom:2px';
     box.append(t);
@@ -3455,6 +3540,7 @@
       tab.tabLabel.textContent = 'Validator';
       root = tab.tabPane;
     } catch (e) { log.warn('sidebar tab unavailable, using floating panel', e); root = floatingRoot(); }
+    initTheme();
     buildUi(root);
     if (state.placesOn) scanPlaces().catch(e => log.warn('place scan', e));
 
