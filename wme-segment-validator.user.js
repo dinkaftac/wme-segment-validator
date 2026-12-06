@@ -6,7 +6,7 @@
 // @supportURL   https://github.com/dinkaftac/wme-segment-validator/issues
 // @updateURL    https://raw.githubusercontent.com/dinkaftac/wme-segment-validator/main/wme-segment-validator.user.js
 // @downloadURL  https://raw.githubusercontent.com/dinkaftac/wme-segment-validator/main/wme-segment-validator.user.js
-// @version      0.30.0
+// @version      0.32.0
 // @description  Segment validator: viewport / managed area / driven area / custom polygon (draw or shapefile), save-triggered re-checks, soft highlights under the roads, clickable error list. Official WME SDK only.
 // @match        https://www.waze.com/*/editor*
 // @match        https://beta.waze.com/*/editor*
@@ -23,7 +23,7 @@
 
   const ID = 'wme-segment-validator';
   const NAME = 'Segment Validator';
-  const VERSION = '0.30.0';
+  const VERSION = '0.32.0';
   const LAYER = 'segment-validator-highlights';
   const HALO_LAYER = 'segment-validator-current';   // halo behind the highlight for the focused segment
   const SCOPE_LAYER = 'segment-validator-scope';
@@ -74,6 +74,7 @@
     showSections: false,      // draw the borders + names of every imported / drawn section
     placesOn: false, uiTab: 'roads', pHideChecked: false, pSev: 'all', pRuleF: 'all', pMark: 'all', pSort: 'sev', pQ: '', pCustom: [], staleYears: 3, pRules: {}, pstore: new Map(), pview: [], pCur: null, placeTags: {},
     skipDone: false,          // sweep only sections not yet swept this session
+    exportSwept: true,        // polygon export: include which sections are already swept
     managedAreaId: 'all',
     managedAreas: [],         // [{ id, name, geometry }]
     driveAreas: null,         // null = not loaded yet, otherwise [{ geometry, name, bbox }]
@@ -938,7 +939,7 @@
   const RESULTS_KEY = 'wme-segment-validator:results:v1';
   const PTAGS_KEY = 'wme-segment-validator:place-tags:v1';   // places you marked checked / closed / moved   // swept sections + issues found, kept across reloads
   const PERSIST = ['enabled', 'autoMove', 'highlightOnly', 'autoSave', 'accumulate', 'loadMP', 'limitToViewport', 'abbrevPattern',
-    'editFocus', 'extraWidth', 'hlStyle', 'hlPattern', 'lineWidth', 'hlAbove', 'colError', 'colWarning', 'colNote', 'colCurrent', 'nearMissM', 'layerOpacity', 'filterSevs', 'filterRules', 'sortBy', 'hideVisited', 'zoomTo', 'selectOnJump', 'sweepZoom', 'bgEnabled', 'showSections', 'skipDone', 'placesOn', 'uiTab', 'pHideChecked', 'pSev', 'pRuleF', 'pMark', 'pSort', 'staleYears', 'mpHidden', 'verbose', 'editBox', 'theme', 'darkFrom', 'darkTo'];
+    'editFocus', 'extraWidth', 'hlStyle', 'hlPattern', 'lineWidth', 'hlAbove', 'colError', 'colWarning', 'colNote', 'colCurrent', 'nearMissM', 'layerOpacity', 'filterSevs', 'filterRules', 'sortBy', 'hideVisited', 'zoomTo', 'selectOnJump', 'exportSwept', 'sweepZoom', 'bgEnabled', 'showSections', 'skipDone', 'placesOn', 'uiTab', 'pHideChecked', 'pSev', 'pRuleF', 'pMark', 'pSort', 'staleYears', 'mpHidden', 'verbose', 'editBox', 'theme', 'darkFrom', 'darkTo'];
   let savedAreaKey = 'viewport';
   const kv = {
     get(k) { try { const t = localStorage.getItem(k); return t ? JSON.parse(t) : null; } catch (e) { return null; } },
@@ -1638,7 +1639,7 @@
       const p = g.properties || {};
       const nm = ['name', 'Name', 'NAME', 'id', 'ID', 'Id', 'label', 'title'].map(k => p[k]).find(v => v != null && String(v).trim() !== '');
       const parts = extractPolygons(g.geometry);
-      parts.forEach((geo, i) => out.push({ geometry: geo, name: nm != null ? String(nm) + (parts.length > 1 ? ` #${i + 1}` : '') : '' }));
+      parts.forEach((geo, i) => out.push({ geometry: geo, name: nm != null ? String(nm) + (parts.length > 1 ? ` #${i + 1}` : '') : '', swept: p.swept === true }));
       return out;
     }
     extractPolygons(g).forEach(geo => out.push({ geometry: geo, name: '' }));
@@ -1727,8 +1728,47 @@
     if (Math.abs(x) > 180 || Math.abs(y) > 90) throw new Error('coordinates are not WGS84 lon/lat (shapefile without a .prj?)');
     const base = file.name.replace(/\.[^.]+$/, '');
     if (polys.every(it => it.name)) polys.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
-    polys.forEach((it, i) => state.polygons.push(mkArea(it.geometry, it.name || (polys.length > 1 ? `${base} #${i + 1}` : base))));
-    log.info(`imported ${polys.length} polygon(s) from ${file.name}`);
+    const keyOf = (name, geometry) => `${name}|${JSON.stringify(geometry.coordinates)}`;
+    const have = new Map(state.polygons.map(a => [keyOf(a.name, a.geometry), a]));
+    const names = new Set(state.polygons.map(a => a.name));
+    let added = 0, skipped = 0, swept = 0;
+    polys.forEach((it, i) => {
+      let name = it.name || (polys.length > 1 ? `${base} #${i + 1}` : base);
+      const key = keyOf(name, it.geometry);
+      let area = have.get(key);
+      if (area) skipped++;
+      else {
+        const wanted = name;                       // swept marks are remembered by name, so names must be unique
+        for (let n = 2; names.has(name); n++) name = `${wanted} (${n})`;
+        area = mkArea(it.geometry, name);
+        state.polygons.push(area);
+        names.add(name); have.set(key, area); added++;
+      }
+      if (it.swept && !area.done) { area.done = true; swept++; }   // import only adds marks, never removes them
+    });
+    log.info(`imported ${added} polygon(s) from ${file.name}, ${skipped} already listed, ${swept} marked swept`);
+    setStatus(`${file.name}: ${added} polygon(s) added, ${skipped} already in the list, ${swept} marked swept.${swept ? ' Tick "Skip sections already swept" before sweeping, or the marks are reset.' : ''}`);
+    return { added, swept, text: ui.status ? ui.status.textContent : '' };
+  }
+
+  // ---- export drawn / imported polygons as GeoJSON, which Import reads back
+  const polygonsToGeoJson = areas => ({ type: 'FeatureCollection',
+    features: areas.map(a => ({ type: 'Feature', properties: { name: a.name, ...(state.exportSwept && a.done ? { swept: true } : {}) }, geometry: a.geometry })) });
+  function exportPolygons() {
+    if (!state.polygons.length) return setStatus('No drawn or imported polygons to export.');
+    const one = /^custom:\d+$/.test(String(state.areaKey)) && state.polygons[Number(String(state.areaKey).slice(7))];   // one picked: only that one
+    const areas = one ? [one] : state.polygons;
+    const d = new Date(), p2 = n => String(n).padStart(2, '0');
+    const base = one ? one.name.replace(/[\\/:*?"<>|#]+/g, '').trim().replace(/\s+/g, '-') || 'polygon' : 'polygons';
+    const name = `segment-validator-${base}-${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}.geojson`;
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([JSON.stringify(polygonsToGeoJson(areas))], { type: 'application/geo+json' }));
+    a.download = name;
+    document.body.append(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+    const swept = state.exportSwept ? `, ${areas.filter(a => a.done).length} marked swept` : ', without swept marks';
+    setStatus(`Exported ${areas.length} polygon(s)${swept} to ${name}`);
+    log.info(`exported ${areas.length} polygon(s) to ${name}`);
   }
 
   // ----------------------------------------------------------------- scan
@@ -3051,6 +3091,7 @@ ${THEME_SEL}[data-wsv-theme="dark"] { color-scheme: dark;
       ui.file.value = '';
       if (!files.length) return;
       const before = state.polygons.length;
+      let marked = 0, summary = '';
       for (const f of files) {
         try {
           if (await isResultsCsv(f)) {
@@ -3059,12 +3100,17 @@ ${THEME_SEL}[data-wsv-theme="dark"] { color-scheme: dark;
             setStatus(`Restored ${r.added} issue(s) from ${f.name}${r.skipped ? ` (${r.skipped} rows skipped)` : ''}. Click an item to re-check it.`);
             continue;
           }
-          setStatus(`Importing ${f.name}...`); await importFile(f);
+          setStatus(`Importing ${f.name}...`);
+          const r = await importFile(f);
+          marked += r.swept; summary = r.text;
         }
         catch (e) { log.error('import failed', f.name, e); setStatus(`Import failed: ${e.message}`); }
       }
       const added = state.polygons.length - before;
       if (added > 0) { persistPolygons(); buildAreaSelect(); await chooseArea(added === 1 ? `custom:${before}` : 'custom:all', true); }
+      if (marked) await drawScopeOutline();
+      if (added > 0 || marked) saveResults();
+      if (summary) setStatus(summary);
     };
     const importBtn = mkBtn('Import', () => ui.file.click());
     ui.splitKm = h('input', { type: 'number', min: 1, max: 100, step: 1, value: 5, style: 'width:48px' });
@@ -3086,6 +3132,7 @@ ${THEME_SEL}[data-wsv-theme="dark"] { color-scheme: dark;
       await chooseArea(`custom:${first}`, true);
       setStatus(`Split into ${kids.length} cells of about ${km} km that follow the original border. Pick a cell or "All" in the Area list to sweep.`);
     });
+    const exportBtn = mkBtn('Export', exportPolygons, { title: 'Save your polygons as a GeoJSON file. Pick one in Area to export only that one.' });
     const clearPolyBtn = mkBtn('Clear', async () => {
       state.polygons = [];
       persistPolygons();
@@ -3216,7 +3263,8 @@ ${THEME_SEL}[data-wsv-theme="dark"] { color-scheme: dark;
     ui.sweepSlot = h('div');                       // holds the sweep controls while a sweep runs
     const areaBox = section('Area and sweep', false,
       h('div', { style: 'margin-top:4px' }, 'Area: ', ui.area),
-      h('div', { style: 'margin-top:4px' }, drawBtn, ' ', importBtn, ' ', clearPolyBtn), ui.sweepHome, ui.file,
+      h('div', { style: 'margin-top:4px' }, drawBtn, ' ', importBtn, ' ', exportBtn, ' ', clearPolyBtn), ui.sweepHome, ui.file,
+      mkCheck('Export with swept marks', state.exportSwept, v => { state.exportSwept = v; persistSoon(); }),
       h('div', { style: 'margin-top:4px;font-size:12px' }, 'Split the selected area into cells of ', ui.splitKm, ' km ', splitBtn, ' ', h('label', {}, ui.splitReplace, ' replace the original')),
       h('div', { style: 'margin-top:4px' }, mkBtn('Fit area', () => fitAreas(areasForKey(), false)), ' ', mkBtn('Go to corner', () => fitAreas(areasForKey(), true)), ' ',
         mkBtn('Mark all unswept', async () => { [...state.polygons, ...state.managedAreas, ...(state.driveAreas || [])].forEach(a => { a.done = false; }); await drawScopeOutline(); saveResults(); })),
