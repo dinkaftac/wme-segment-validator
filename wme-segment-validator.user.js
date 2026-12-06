@@ -6,7 +6,7 @@
 // @supportURL   https://github.com/dinkaftac/wme-segment-validator/issues
 // @updateURL    https://raw.githubusercontent.com/dinkaftac/wme-segment-validator/main/wme-segment-validator.user.js
 // @downloadURL  https://raw.githubusercontent.com/dinkaftac/wme-segment-validator/main/wme-segment-validator.user.js
-// @version      0.33.0
+// @version      0.34.0
 // @description  Segment validator: viewport / managed area / driven area / custom polygon (draw or shapefile), save-triggered re-checks, soft highlights under the roads, clickable error list. Official WME SDK only.
 // @match        https://www.waze.com/*/editor*
 // @match        https://beta.waze.com/*/editor*
@@ -23,7 +23,7 @@
 
   const ID = 'wme-segment-validator';
   const NAME = 'Segment Validator';
-  const VERSION = '0.33.0';
+  const VERSION = '0.34.0';
   const LAYER = 'segment-validator-highlights';
   const HALO_LAYER = 'segment-validator-current';   // halo behind the highlight for the focused segment
   const SCOPE_LAYER = 'segment-validator-scope';
@@ -75,6 +75,7 @@
     placesOn: false, uiTab: 'roads', pHideChecked: false, pSev: 'all', pRuleF: 'all', pMark: 'all', pSort: 'sev', pQ: '', pCustom: [], staleYears: 3, pRules: {}, pstore: new Map(), pview: [], pCur: null, placeTags: {},
     skipDone: false,          // sweep only sections not yet swept this session
     exportSwept: true,        // polygon export: include which sections are already swept
+    deferGoogle: false,       // leave closed-place checks to Google POI Checker when it is running
     managedAreaId: 'all',
     managedAreas: [],         // [{ id, name, geometry }]
     driveAreas: null,         // null = not loaded yet, otherwise [{ geometry, name, bbox }]
@@ -939,7 +940,7 @@
   const RESULTS_KEY = 'wme-segment-validator:results:v1';
   const PTAGS_KEY = 'wme-segment-validator:place-tags:v1';   // places you marked checked / closed / moved   // swept sections + issues found, kept across reloads
   const PERSIST = ['enabled', 'autoMove', 'highlightOnly', 'autoSave', 'accumulate', 'loadMP', 'limitToViewport', 'abbrevPattern',
-    'editFocus', 'extraWidth', 'hlStyle', 'hlPattern', 'lineWidth', 'hlAbove', 'colError', 'colWarning', 'colNote', 'colCurrent', 'nearMissM', 'layerOpacity', 'filterSevs', 'filterRules', 'sortBy', 'hideVisited', 'zoomTo', 'selectOnJump', 'exportSwept', 'sweepZoom', 'bgEnabled', 'showSections', 'skipDone', 'placesOn', 'uiTab', 'pHideChecked', 'pSev', 'pRuleF', 'pMark', 'pSort', 'staleYears', 'mpHidden', 'verbose', 'editBox', 'theme', 'darkFrom', 'darkTo'];
+    'editFocus', 'extraWidth', 'hlStyle', 'hlPattern', 'lineWidth', 'hlAbove', 'colError', 'colWarning', 'colNote', 'colCurrent', 'nearMissM', 'layerOpacity', 'filterSevs', 'filterRules', 'sortBy', 'hideVisited', 'zoomTo', 'selectOnJump', 'exportSwept', 'deferGoogle', 'sweepZoom', 'bgEnabled', 'showSections', 'skipDone', 'placesOn', 'uiTab', 'pHideChecked', 'pSev', 'pRuleF', 'pMark', 'pSort', 'staleYears', 'mpHidden', 'verbose', 'editBox', 'theme', 'darkFrom', 'darkTo'];
   let savedAreaKey = 'viewport';
   const kv = {
     get(k) { try { const t = localStorage.getItem(k); return t ? JSON.parse(t) : null; } catch (e) { return null; } },
@@ -2634,6 +2635,8 @@
     const arr = mdl.getObjectArray() || [];
     if (!gpLogged && arr.length) { gpLogged = true; const a0 = A(arr[0]); log.info(`google places in WME: ${arr.length}; fields: ${Object.keys(a0).join(',')}; businessStatus=${fmt(a0.businessStatus)} linked=${fmt(a0.linkedWazeVenueIds)} displayNames=${fmt(a0.displayNames).slice(0, 120)}`); }
     const areas = state.scope === 'viewport' ? null : areasForKey();
+    // Google POI Checker says on the page what it covers. Absent (not installed or not started): we check as before.
+    const gpc = state.deferGoogle ? String(document.documentElement.getAttribute('data-gpc-covers') || '').split(',') : [];
     let kept = 0;
     for (const o of arr) {
       const a = A(o), geo = a.geoJSONGeometry;
@@ -2645,8 +2648,8 @@
       const st = String(a.businessStatus == null ? '' : a.businessStatus).toUpperCase();
       const perm = /PERMANENT/.test(st), temp = /TEMPOR/.test(st);
       const hits = [];
-      if (linked.length && perm && state.pRules.G_CLOSED_LINKED) hits.push('G_CLOSED_LINKED');
-      if (linked.length && temp && state.pRules.G_TEMP_LINKED) hits.push('G_TEMP_LINKED');
+      if (linked.length && perm && state.pRules.G_CLOSED_LINKED && !gpc.includes('closed')) hits.push('G_CLOSED_LINKED');
+      if (linked.length && temp && state.pRules.G_TEMP_LINKED && !gpc.includes('temp')) hits.push('G_TEMP_LINKED');
       if (!linked.length && !perm && !temp && state.pRules.G_NOT_IN_WAZE) hits.push('G_NOT_IN_WAZE');
       if (!hits.length) continue;
       const gid = String(a.id == null ? o.id : a.id);
@@ -2915,6 +2918,7 @@
         if (v) await scanPlaces(); else { await sdk.Map.removeAllFeaturesFromLayer({ layerName: PLACE_LAYER }); setPStatus('Place check off'); }
       }),
       h('div', { style: 'font-size:11px;color:var(--wsv-muted)' }, 'Uses the Area chosen in the Roads tab. G opens Google Maps for you to look at reviews and photos; ⚑ marks a place checked, closed or moved.'),
+      mkCheck('Leave closed linked places to Google POI Checker (only when it is running; press its Scan Venues)', state.deferGoogle, v => { state.deferGoogle = v; persistSoon(); if (state.placesOn) scanPlaces().catch(e => log.warn('place scan', e)); }),
       h('div', { style: 'margin-top:6px' }, mkBtn('Scan places', () => { if (!state.placesOn) return setPStatus('Tick "Check places" first.'); scanPlaces(); }, { style: 'font-weight:bold' }), ' ',
         mkBtn('Export CSV', exportPlacesCsv), ' ', mkBtn('Probe suggestions', () => probeSuggestions().catch(e => log.error('probe failed', e)), { title: 'Logs what the SDK offers as edit suggestions, for checking whether Google place suggestions are included' })),
     );
