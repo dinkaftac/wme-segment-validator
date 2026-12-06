@@ -6,7 +6,7 @@
 // @supportURL   https://github.com/dinkaftac/wme-segment-validator/issues
 // @updateURL    https://raw.githubusercontent.com/dinkaftac/wme-segment-validator/main/wme-segment-validator.user.js
 // @downloadURL  https://raw.githubusercontent.com/dinkaftac/wme-segment-validator/main/wme-segment-validator.user.js
-// @version      0.32.0
+// @version      0.33.0
 // @description  Segment validator: viewport / managed area / driven area / custom polygon (draw or shapefile), save-triggered re-checks, soft highlights under the roads, clickable error list. Official WME SDK only.
 // @match        https://www.waze.com/*/editor*
 // @match        https://beta.waze.com/*/editor*
@@ -23,7 +23,7 @@
 
   const ID = 'wme-segment-validator';
   const NAME = 'Segment Validator';
-  const VERSION = '0.32.0';
+  const VERSION = '0.33.0';
   const LAYER = 'segment-validator-highlights';
   const HALO_LAYER = 'segment-validator-current';   // halo behind the highlight for the focused segment
   const SCOPE_LAYER = 'segment-validator-scope';
@@ -1481,6 +1481,7 @@
   }
   async function toggleSweep() {
     if (state.sweeping) { state.sweepCancel = true; state.sweepPaused = false; return setStatus('Stopping sweep...'); }
+    if (svraBusy()) return setStatus('Road Assistant is working. Start the sweep when it has finished.');
     const areas = areasForKey();
     if (state.scope !== 'area' || !areas.length) return setStatus('Pick a managed, drive or imported area first.');
     let groups = areas.length > 1 ? areas.map(a => [a]) : [areas];      // several areas: one section after another, each marked done when finished
@@ -1771,6 +1772,15 @@
     log.info(`exported ${areas.length} polygon(s) to ${name}`);
   }
 
+  // ---- busy signal shared with Street View Road Assistant: whoever is moving the map goes first
+  const SVRA_WAIT = 'Waiting: Road Assistant is working...';
+  const svraBusy = () => { const t = Number(document.documentElement.getAttribute('data-svra-busy')); return !!t && Date.now() - t < 5000; };
+  function publishBusy() {                           // set while sweeping or re-checking the list
+    const el = document.documentElement;
+    if (state.sweeping) el.setAttribute('data-wsv-busy', String(Date.now()));
+    else el.removeAttribute('data-wsv-busy');
+  }
+
   // ----------------------------------------------------------------- scan
   let token = 0, retries = 0, retryTimer;
   const MAX_RETRIES = 12;
@@ -1782,7 +1792,7 @@
       log.info(`scan deferred: map still loading (retry ${Math.min(retries + 1, MAX_RETRIES)}/${MAX_RETRIES})`);
       setStatus('Waiting for map data...');
       clearTimeout(retryTimer);
-      if (retries++ < MAX_RETRIES) retryTimer = setTimeout(() => { if (state.autoMove) scan().catch(onScanError); }, 700);
+      if (retries++ < MAX_RETRIES) retryTimer = setTimeout(() => { if (state.autoMove) run(); }, 700);
       return;
     }
     retries = 0;
@@ -1925,6 +1935,7 @@
   async function liveRevalidate() {
     if (liveBusy) { liveAgain = true; return; }
     if (!state.enabled || state.sweeping) return;
+    if (svraBusy()) { scheduleLive(); return; }       // the edited ids are kept for later
     liveBusy = true;
     try {
       const segIds = [...liveSegs], nodeIds = [...liveNodes];
@@ -2006,6 +2017,7 @@
   async function recheckList() {
     if (rechecking) { state.sweepCancel = true; return setStatus('Stopping re-check...'); }
     if (state.sweeping) return setStatus('Stop the sweep first.');
+    if (svraBusy()) return setStatus('Road Assistant is working. Re-check when it has finished.');
     if (!state.enabled) return setStatus('Validator off');
     const queue = new Map(state.view.map(e => [e.id, e]));
     const total = queue.size;
@@ -3612,7 +3624,13 @@ ${THEME_SEL}[data-wsv-theme="dark"] { color-scheme: dark;
     buildUi(root);
     if (state.placesOn) scanPlaces().catch(e => log.warn('place scan', e));
 
-    run = debounce(() => { if (state.sweeping) return; if (state.autoMove) scan().catch(onScanError); else setStatus('Settings changed. Press Scan Now.'); }, 500);
+    run = debounce(() => {
+      if (state.sweeping) return;
+      if (!state.autoMove) return setStatus('Settings changed. Press Scan Now.');
+      if (svraBusy()) { setStatus(SVRA_WAIT); run(); return; }   // try again until it has finished
+      scan().catch(onScanError);
+    }, 500);
+    setInterval(publishBusy, 250);
     ['wme-map-data-loaded', 'wme-map-zoom-changed', 'wme-map-move-end'].forEach(n => on(n, run));
     on('wme-after-edit', collectEdited);
     on('wme-selection-changed', paintEditBoxSoon);
