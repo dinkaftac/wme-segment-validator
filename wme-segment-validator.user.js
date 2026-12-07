@@ -6,7 +6,7 @@
 // @supportURL   https://github.com/dinkaftac/wme-segment-validator/issues
 // @updateURL    https://raw.githubusercontent.com/dinkaftac/wme-segment-validator/main/wme-segment-validator.user.js
 // @downloadURL  https://raw.githubusercontent.com/dinkaftac/wme-segment-validator/main/wme-segment-validator.user.js
-// @version      0.34.2
+// @version      0.35.0
 // @description  Segment validator: viewport / managed area / driven area / custom polygon (draw or shapefile), save-triggered re-checks, soft highlights under the roads, clickable error list. Official WME SDK only.
 // @match        https://www.waze.com/*/editor*
 // @match        https://beta.waze.com/*/editor*
@@ -23,7 +23,7 @@
 
   const ID = 'wme-segment-validator';
   const NAME = 'Segment Validator';
-  const VERSION = '0.34.2';
+  const VERSION = '0.35.0';
   const LAYER = 'segment-validator-highlights';
   const HALO_LAYER = 'segment-validator-current';   // halo behind the highlight for the focused segment
   const SCOPE_LAYER = 'segment-validator-scope';
@@ -71,6 +71,9 @@
     sweeping: false, sweepCancel: false, sweepPaused: false,
     sweepZoom: 14, bgEnabled: false, open: {}, areasReady: false,
     limitToViewport: true,
+    scanWhole: false,         // Scan Now sweeps the whole selected area
+    autoNext: false,          // after a sweep, move to the next section
+    autoNextSweep: false,     // ...and sweep it too
     showGap: true,            // show Road Assistant's "area is missing many segments" notice
     alsoView: true,           // area scope: ALSO check what is on screen (panning, editing outside the area)
     viewExt: null,            // map extent of the last scan, used to keep on-screen results listed in area scope
@@ -942,7 +945,7 @@
   const POLY_KEY = 'wme-segment-validator:polygons:v1';
   const RESULTS_KEY = 'wme-segment-validator:results:v1';
   const PTAGS_KEY = 'wme-segment-validator:place-tags:v1';   // places you marked checked / closed / moved   // swept sections + issues found, kept across reloads
-  const PERSIST = ['enabled', 'autoMove', 'highlightOnly', 'autoSave', 'accumulate', 'loadMP', 'limitToViewport', 'alsoView', 'showGap', 'abbrevPattern',
+  const PERSIST = ['enabled', 'autoMove', 'highlightOnly', 'autoSave', 'accumulate', 'loadMP', 'limitToViewport', 'alsoView', 'showGap', 'scanWhole', 'autoNext', 'autoNextSweep', 'abbrevPattern',
     'editFocus', 'extraWidth', 'hlStyle', 'hlPattern', 'lineWidth', 'hlAbove', 'colError', 'colWarning', 'colNote', 'colCurrent', 'nearMissM', 'layerOpacity', 'filterSevs', 'filterRules', 'sortBy', 'hideVisited', 'zoomTo', 'selectOnJump', 'exportSwept', 'deferGoogle', 'sweepZoom', 'bgEnabled', 'showSections', 'skipDone', 'placesOn', 'uiTab', 'pHideChecked', 'pSev', 'pRuleF', 'pMark', 'pSort', 'staleYears', 'mpHidden', 'verbose', 'editBox', 'theme', 'darkFrom', 'darkTo'];
   let savedAreaKey = 'viewport';
   const kv = {
@@ -1425,6 +1428,14 @@
     if ([...sel.options].some(o => o.value === state.areaKey)) sel.value = state.areaKey;
     else { state.areaKey = 'viewport'; state.scope = 'viewport'; sel.value = 'viewport'; }
   }
+  function updateSecLbl() {
+    if (!ui.secLbl) return;
+    const [g] = String(state.areaKey).split(':');
+    const pool = (g === 'managed' ? state.managedAreas : g === 'drive' ? state.driveAreas : g === 'custom' ? state.polygons : []) || [];
+    const one = areasForKey();
+    const i = one.length === 1 && !String(state.areaKey).endsWith(':all') ? pool.indexOf(one[0]) : -1;
+    ui.secLbl.textContent = i >= 0 ? `${i + 1}/${pool.length} ${one[0].name}${one[0].done ? ' \u2713' : ''}` : (pool.length ? `${pool.length} sections` : '');
+  }
   async function chooseArea(key, pan) {
     state.areaKey = key;
     persistSoon();
@@ -1432,6 +1443,7 @@
     ui.scopeNote.textContent = '';
     if (ui.area.value !== key) ui.area.value = key;
     await drawScopeOutline();
+    updateSecLbl();
     await refreshView();
     if (pan && state.scope === 'area') {
       await fitAreas(areasForKey(), false);
@@ -1473,6 +1485,7 @@
     state.sweeping = false; state.sweepCancel = false; state.sweepPaused = false;
     if (ui.sweepCtl) ui.sweepHome.append(ui.sweepCtl);
     if (ui.sweepBtn) ui.sweepBtn.textContent = 'Sweep area';
+    if (ui.sweepBtn2) ui.sweepBtn2.textContent = 'Sweep area';
     if (ui.pauseBtn) { ui.pauseBtn.textContent = 'Pause'; ui.pauseBtn.disabled = true; }
   }
   // WME's own Google Places tab re-queries Google on every map move; our sweep moves the map a lot and the server answers 502.
@@ -1483,13 +1496,13 @@
       return !!(el && el.offsetParent !== null);
     } catch (e) { return false; }
   }
-  async function toggleSweep() {
+  async function toggleSweep(opt = {}) {
     if (state.sweeping) { state.sweepCancel = true; state.sweepPaused = false; return setStatus('Stopping sweep...'); }
     if (svraBusy()) return setStatus('Road Assistant is working. Start the sweep when it has finished.');
     const areas = areasForKey();
     if (state.scope !== 'area' || !areas.length) return setStatus('Pick a managed, drive or imported area first.');
     let groups = areas.length > 1 ? areas.map(a => [a]) : [areas];      // several areas: one section after another, each marked done when finished
-    if (state.skipDone) {                             // skip swept sections, but never leave the button doing nothing
+    if (state.skipDone && !opt.again) {               // skip swept sections, but never leave the button doing nothing
       const todo = groups.filter(g => !g.every(a => a.done));
       if (todo.length) groups = todo;
       else if (!window.confirm('Every section here is already swept.\n\nSweep it again to re-check the issues?')) {
@@ -1498,10 +1511,11 @@
       } else log.info('sweep again: every selected section was already swept');
     }
     const z = Math.min(17, Math.max(12, Number(ui.zoomSweep.value) || 14));
+    let completed = false;
     state.sweeping = true; state.sweepCancel = false;
     sweepPrev = { lim: state.limitToViewport, acc: state.accumulate };
     state.limitToViewport = true; state.accumulate = true;
-    ui.sweepBtn.textContent = 'Stop sweep';
+    ui.sweepBtn.textContent = 'Stop sweep'; if (ui.sweepBtn2) ui.sweepBtn2.textContent = 'Stop sweep';
     ui.pauseBtn.disabled = false;
     if (ui.sweepCtl) ui.sweepSlot.append(ui.sweepCtl);   // stays in sight while its group is closed
     let home = null;                                  // where the map was before the sweep, restored when it ends
@@ -1549,6 +1563,7 @@
         }
       }
       const stopped = state.sweepCancel;
+      completed = !stopped;
       log.info(`sweep ${stopped ? 'stopped' : 'finished'}: ${tiles.length} tiles, stored=${state.store.size}`);
       if (ui.sweepBar && !stopped) ui.sweepBar.firstChild.style.width = '100%';
       await refreshView();
@@ -1556,8 +1571,28 @@
       setStatus(`Sweep ${stopped ? 'stopped' : 'done'} in ${mmss(Date.now() - tStart - pausedMs)} · ${state.view.length} issues`);
     } finally {
       endSweep();
-      if (home) { try { await sdk.Map.setMapCenter({ lonLat: home.c, zoomLevel: home.z }); } catch (e) { log.warn('restore view after sweep', e); } }
+      if (home && !(completed && state.autoNext)) { try { await sdk.Map.setMapCenter({ lonLat: home.c, zoomLevel: home.z }); } catch (e) { log.warn('restore view after sweep', e); } }
     }
+    if (completed && state.autoNext) {                // sweep finished: go to the next section, and sweep it if asked
+      const moved = await stepArea(1, true);
+      if (moved && state.autoNextSweep && !state.sweepCancel) setTimeout(() => toggleSweep({ again: true }).catch(e => { log.error('sweep failed', e); endSweep(); }), 600);
+    }
+  }
+  // Previous / next section of the picked list (managed, drive or imported). From "All" or the screen it starts at the section under the map centre.
+  async function stepArea(d, auto) {
+    const [g] = String(state.areaKey).split(':');
+    const pool = (g === 'managed' ? state.managedAreas : g === 'drive' ? state.driveAreas : g === 'custom' ? state.polygons : []) || [];
+    if (!pool.length) { setStatus('Pick a managed, drive or imported section first.'); return false; }
+    let i = areasForKey().length === 1 && !String(state.areaKey).endsWith(':all') ? pool.indexOf(areasForKey()[0]) : -1;
+    if (i < 0) {
+      try { const c = await sdk.Map.getMapCenter(); i = pool.findIndex(a => polygonContains([c.lon, c.lat], a.geometry)); } catch (e) { /* ignore */ }
+      if (i < 0) i = d > 0 ? -1 : pool.length;
+    }
+    let n = i + d;
+    while (n >= 0 && n < pool.length && auto && state.skipDone && pool[n].done) n += d;   // automatic: leave swept ones out
+    if (n < 0 || n >= pool.length) { setStatus(auto ? 'Last section done. There is no next section.' : (d > 0 ? 'This is the last section.' : 'This is the first section.')); return false; }
+    await chooseArea(`${g}:${n}`, true);
+    return true;
   }
   async function withPermission(cands) {
     const keep = [];
@@ -3184,6 +3219,8 @@ ${THEME_SEL}[data-wsv-theme="dark"] { color-scheme: dark;
     ui.zoomSweep.onchange = () => { state.sweepZoom = Number(ui.zoomSweep.value) || 14; };
     ui.sweepBtn = mkBtn('Sweep area', () => toggleSweep().catch(e => { log.error('sweep failed', e); endSweep(); }));
 
+    ui.sweepBtn2 = mkBtn('Sweep area', () => toggleSweep({ again: true }).catch(e => { log.error('sweep failed', e); endSweep(); }), { title: 'Visit the whole selected area screen by screen and check it again, even if it was swept before.' });
+    ui.secLbl = h('span', { style: 'font-size:12px;margin:0 6px' });
     ui.pauseBtn = mkBtn('Pause', () => {
       if (!state.sweeping) return;
       state.sweepPaused = !state.sweepPaused;
@@ -3192,7 +3229,9 @@ ${THEME_SEL}[data-wsv-theme="dark"] { color-scheme: dark;
     }, { disabled: true });
     ui.nudgeBtn = mkBtn('Refresh map', () => nudgeMap('button'));
     ui.sweepBar = h('div', { style: 'height:6px;background:var(--wsv-track);border-radius:3px;margin:4px 0;overflow:hidden' }, h('div', { style: 'height:6px;width:0;background:var(--wsv-accent)' }));
-    ui.scanBtn = mkBtn('Scan Now', () => scan({ force: true }).catch(onScanError), { style: 'font-weight:bold;padding:3px 10px' });
+    ui.scanBtn = mkBtn('Scan Now', () => (state.scanWhole && state.scope === 'area' && areasForKey().length && !state.sweeping
+      ? toggleSweep({ again: true }).catch(e => { log.error('sweep failed', e); endSweep(); })
+      : scan({ force: true }).catch(onScanError)), { style: 'font-weight:bold;padding:3px 10px' });
     ui.recheckBtn = mkBtn('Re-check list', () => recheckList().catch(e => { log.error('re-check failed', e); setStatus('Re-check error, copy the debug log'); }),
       { title: 'Visit every listed issue and check it again. Fixed ones are removed, the rest stay.' });
     ui.status = h('div', { style: 'margin:6px 0;color:var(--wsv-muted);font-size:12px;min-height:30px' });
@@ -3347,7 +3386,11 @@ ${THEME_SEL}[data-wsv-theme="dark"] { color-scheme: dark;
         for (const layerName of [LAYER, HALO_LAYER, SCOPE_LAYER, BORDER_LAYER, MP_LAYER, PLACE_LAYER]) await sdk.Map.setLayerVisibility({ layerName, visibility: v });
         if (v) run();
       }),
-      h('div', { style: 'margin-top:8px' }, ui.scanBtn, ' ', ui.recheckBtn, ' ', mkBtn('Clear Highlights', () => clearHighlights())),
+      h('div', { style: 'margin-top:8px' }, ui.scanBtn, ' ', ui.recheckBtn, ' ', ui.sweepBtn2, ' ', mkBtn('Clear Highlights', () => clearHighlights())),
+      h('div', { style: 'margin-top:4px' }, mkBtn('\u25C0 Section', () => stepArea(-1)), ui.secLbl, mkBtn('Section \u25B6', () => stepArea(1))),
+      mkCheck('Scan Now checks the whole selected area (sweeps it)', state.scanWhole, v => { state.scanWhole = v; }),
+      mkCheck('When a sweep finishes, go to the next section', state.autoNext, v => { state.autoNext = v; }),
+      mkCheck('...and sweep it too (skips swept ones if "Skip sections already swept" is on)', state.autoNextSweep, v => { state.autoNextSweep = v; }),
       ui.sweepSlot,
     );
     roadsPane.append(mainCard, ui.status, ui.scopeNote, ui.gapNote, results, areaBox, scanBox, checksBox, mpSection, appearance, debugBox);
