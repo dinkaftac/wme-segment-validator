@@ -6,7 +6,7 @@
 // @supportURL   https://github.com/dinkaftac/wme-segment-validator/issues
 // @updateURL    https://raw.githubusercontent.com/dinkaftac/wme-segment-validator/main/wme-segment-validator.user.js
 // @downloadURL  https://raw.githubusercontent.com/dinkaftac/wme-segment-validator/main/wme-segment-validator.user.js
-// @version      0.34.0
+// @version      0.29.2
 // @description  Segment validator: viewport / managed area / driven area / custom polygon (draw or shapefile), save-triggered re-checks, soft highlights under the roads, clickable error list. Official WME SDK only.
 // @match        https://www.waze.com/*/editor*
 // @match        https://beta.waze.com/*/editor*
@@ -23,7 +23,7 @@
 
   const ID = 'wme-segment-validator';
   const NAME = 'Segment Validator';
-  const VERSION = '0.34.0';
+  const VERSION = '0.29.2';
   const LAYER = 'segment-validator-highlights';
   const HALO_LAYER = 'segment-validator-current';   // halo behind the highlight for the focused segment
   const SCOPE_LAYER = 'segment-validator-scope';
@@ -71,11 +71,11 @@
     sweeping: false, sweepCancel: false, sweepPaused: false,
     sweepZoom: 14, bgEnabled: false, open: {}, areasReady: false,
     limitToViewport: true,
+    alsoView: true,           // area scope: ALSO check what is on screen (panning, editing outside the area)
+    viewExt: null,            // map extent of the last scan, used to keep on-screen results listed in area scope
     showSections: false,      // draw the borders + names of every imported / drawn section
     placesOn: false, uiTab: 'roads', pHideChecked: false, pSev: 'all', pRuleF: 'all', pMark: 'all', pSort: 'sev', pQ: '', pCustom: [], staleYears: 3, pRules: {}, pstore: new Map(), pview: [], pCur: null, placeTags: {},
     skipDone: false,          // sweep only sections not yet swept this session
-    exportSwept: true,        // polygon export: include which sections are already swept
-    deferGoogle: false,       // leave closed-place checks to Google POI Checker when it is running
     managedAreaId: 'all',
     managedAreas: [],         // [{ id, name, geometry }]
     driveAreas: null,         // null = not loaded yet, otherwise [{ geometry, name, bbox }]
@@ -88,8 +88,8 @@
     store: new Map(),         // segmentId -> { id, geometry, mid, rt, hits: [ruleId] }
     visited: new Set(),
     view: [],
-    filterSevs: [],           // selected severities; empty = all
-    filterRules: [],          // selected rules; empty = all (several = any of them)
+    filterSev: 'all',
+    filterRule: 'all',
     sortBy: 'severity',
     hideVisited: false,
     editFocus: true,          // the check after an edit covers only the roads edited and those affected, not every listed issue
@@ -939,8 +939,8 @@
   const POLY_KEY = 'wme-segment-validator:polygons:v1';
   const RESULTS_KEY = 'wme-segment-validator:results:v1';
   const PTAGS_KEY = 'wme-segment-validator:place-tags:v1';   // places you marked checked / closed / moved   // swept sections + issues found, kept across reloads
-  const PERSIST = ['enabled', 'autoMove', 'highlightOnly', 'autoSave', 'accumulate', 'loadMP', 'limitToViewport', 'abbrevPattern',
-    'editFocus', 'extraWidth', 'hlStyle', 'hlPattern', 'lineWidth', 'hlAbove', 'colError', 'colWarning', 'colNote', 'colCurrent', 'nearMissM', 'layerOpacity', 'filterSevs', 'filterRules', 'sortBy', 'hideVisited', 'zoomTo', 'selectOnJump', 'exportSwept', 'deferGoogle', 'sweepZoom', 'bgEnabled', 'showSections', 'skipDone', 'placesOn', 'uiTab', 'pHideChecked', 'pSev', 'pRuleF', 'pMark', 'pSort', 'staleYears', 'mpHidden', 'verbose', 'editBox', 'theme', 'darkFrom', 'darkTo'];
+  const PERSIST = ['enabled', 'autoMove', 'highlightOnly', 'autoSave', 'accumulate', 'loadMP', 'limitToViewport', 'alsoView', 'abbrevPattern',
+    'editFocus', 'extraWidth', 'hlStyle', 'hlPattern', 'lineWidth', 'hlAbove', 'colError', 'colWarning', 'colNote', 'colCurrent', 'nearMissM', 'layerOpacity', 'filterSev', 'filterRule', 'sortBy', 'hideVisited', 'zoomTo', 'selectOnJump', 'sweepZoom', 'bgEnabled', 'showSections', 'skipDone', 'placesOn', 'uiTab', 'pHideChecked', 'pSev', 'pRuleF', 'pMark', 'pSort', 'staleYears', 'mpHidden', 'verbose', 'editBox', 'theme', 'darkFrom', 'darkTo'];
   let savedAreaKey = 'viewport';
   const kv = {
     get(k) { try { const t = localStorage.getItem(k); return t ? JSON.parse(t) : null; } catch (e) { return null; } },
@@ -971,10 +971,8 @@
     if (state.pHideChecked && state.pMark === 'all') state.pMark = 'unmarked';
     state.pHideChecked = false;
     if (state.pRuleF !== 'all' && !PRULE_BY_ID[state.pRuleF]) state.pRuleF = 'all';
-    if (sv && !('filterSevs' in sv) && sv.filterSev && sv.filterSev !== 'all') state.filterSevs = [sv.filterSev];     // single choice saved by 0.29.x
-    if (sv && !('filterRules' in sv) && sv.filterRule && sv.filterRule !== 'all') state.filterRules = [sv.filterRule];
-    state.filterSevs = (Array.isArray(state.filterSevs) ? state.filterSevs : []).filter(k => ['error', 'warning', 'note'].includes(k));
-    state.filterRules = (Array.isArray(state.filterRules) ? state.filterRules : []).filter(id => RULE_BY_ID[id]);
+    if (!['all', 'error', 'warning', 'note'].includes(state.filterSev)) state.filterSev = 'all';
+    if (state.filterRule !== 'all' && !RULE_BY_ID[state.filterRule]) state.filterRule = 'all';
     if (!['severity', 'distance', 'id'].includes(state.sortBy)) state.sortBy = 'severity';
     if (!['roads', 'places'].includes(state.uiTab)) state.uiTab = 'roads';
     state.staleYears = Math.min(30, Math.max(1, Number(state.staleYears) || 3));
@@ -1482,7 +1480,6 @@
   }
   async function toggleSweep() {
     if (state.sweeping) { state.sweepCancel = true; state.sweepPaused = false; return setStatus('Stopping sweep...'); }
-    if (svraBusy()) return setStatus('Road Assistant is working. Start the sweep when it has finished.');
     const areas = areasForKey();
     if (state.scope !== 'area' || !areas.length) return setStatus('Pick a managed, drive or imported area first.');
     let groups = areas.length > 1 ? areas.map(a => [a]) : [areas];      // several areas: one section after another, each marked done when finished
@@ -1570,9 +1567,15 @@
     const inView = s => bboxHit(segBBox(s), extent);
     if (state.scope === 'viewport') return { cands: all.filter(inView) };
     const areas = areasForKey();
-    if (!areas.length) return { cands: [], empty: 'area' };
+    const alsoView = state.alsoView && !state.sweeping;   // a sweep moves the map around: keep it to the area
+    if (!areas.length && !alsoView) return { cands: [], empty: 'area' };
     const cands = state.limitToViewport ? all.filter(inView) : all;
-    return { cands: cands.filter(s => areas.some(a => segInArea(s, a))) };
+    const out = cands.filter(s => areas.some(a => segInArea(s, a)));
+    if (alsoView) {                                 // the screen is always checked, inside the area or not
+      const seen = new Set(out.map(s => s.id));
+      for (const s of all) if (!seen.has(s.id) && inView(s)) out.push(s);
+    }
+    return { cands: out };
   }
   async function drawScopeOutline() {              // the selected area(s): thick, on top
     await sdk.Map.removeAllFeaturesFromLayer({ layerName: SCOPE_LAYER });
@@ -1641,7 +1644,7 @@
       const p = g.properties || {};
       const nm = ['name', 'Name', 'NAME', 'id', 'ID', 'Id', 'label', 'title'].map(k => p[k]).find(v => v != null && String(v).trim() !== '');
       const parts = extractPolygons(g.geometry);
-      parts.forEach((geo, i) => out.push({ geometry: geo, name: nm != null ? String(nm) + (parts.length > 1 ? ` #${i + 1}` : '') : '', swept: p.swept === true }));
+      parts.forEach((geo, i) => out.push({ geometry: geo, name: nm != null ? String(nm) + (parts.length > 1 ? ` #${i + 1}` : '') : '' }));
       return out;
     }
     extractPolygons(g).forEach(geo => out.push({ geometry: geo, name: '' }));
@@ -1730,56 +1733,8 @@
     if (Math.abs(x) > 180 || Math.abs(y) > 90) throw new Error('coordinates are not WGS84 lon/lat (shapefile without a .prj?)');
     const base = file.name.replace(/\.[^.]+$/, '');
     if (polys.every(it => it.name)) polys.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
-    const keyOf = (name, geometry) => `${name}|${JSON.stringify(geometry.coordinates)}`;
-    const have = new Map(state.polygons.map(a => [keyOf(a.name, a.geometry), a]));
-    const names = new Set(state.polygons.map(a => a.name));
-    let added = 0, skipped = 0, swept = 0;
-    polys.forEach((it, i) => {
-      let name = it.name || (polys.length > 1 ? `${base} #${i + 1}` : base);
-      const key = keyOf(name, it.geometry);
-      let area = have.get(key);
-      if (area) skipped++;
-      else {
-        const wanted = name;                       // swept marks are remembered by name, so names must be unique
-        for (let n = 2; names.has(name); n++) name = `${wanted} (${n})`;
-        area = mkArea(it.geometry, name);
-        state.polygons.push(area);
-        names.add(name); have.set(key, area); added++;
-      }
-      if (it.swept && !area.done) { area.done = true; swept++; }   // import only adds marks, never removes them
-    });
-    log.info(`imported ${added} polygon(s) from ${file.name}, ${skipped} already listed, ${swept} marked swept`);
-    setStatus(`${file.name}: ${added} polygon(s) added, ${skipped} already in the list, ${swept} marked swept.${swept ? ' Tick "Skip sections already swept" before sweeping, or the marks are reset.' : ''}`);
-    return { added, swept, text: ui.status ? ui.status.textContent : '' };
-  }
-
-  // ---- export drawn / imported polygons as GeoJSON, which Import reads back
-  const polygonsToGeoJson = areas => ({ type: 'FeatureCollection',
-    features: areas.map(a => ({ type: 'Feature', properties: { name: a.name, ...(state.exportSwept && a.done ? { swept: true } : {}) }, geometry: a.geometry })) });
-  function exportPolygons() {
-    if (!state.polygons.length) return setStatus('No drawn or imported polygons to export.');
-    const one = /^custom:\d+$/.test(String(state.areaKey)) && state.polygons[Number(String(state.areaKey).slice(7))];   // one picked: only that one
-    const areas = one ? [one] : state.polygons;
-    const d = new Date(), p2 = n => String(n).padStart(2, '0');
-    const base = one ? one.name.replace(/[\\/:*?"<>|#]+/g, '').trim().replace(/\s+/g, '-') || 'polygon' : 'polygons';
-    const name = `segment-validator-${base}-${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}.geojson`;
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(new Blob([JSON.stringify(polygonsToGeoJson(areas))], { type: 'application/geo+json' }));
-    a.download = name;
-    document.body.append(a); a.click(); a.remove();
-    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
-    const swept = state.exportSwept ? `, ${areas.filter(a => a.done).length} marked swept` : ', without swept marks';
-    setStatus(`Exported ${areas.length} polygon(s)${swept} to ${name}`);
-    log.info(`exported ${areas.length} polygon(s) to ${name}`);
-  }
-
-  // ---- busy signal shared with Street View Road Assistant: whoever is moving the map goes first
-  const SVRA_WAIT = 'Waiting: Road Assistant is working...';
-  const svraBusy = () => { const t = Number(document.documentElement.getAttribute('data-svra-busy')); return !!t && Date.now() - t < 5000; };
-  function publishBusy() {                           // set while sweeping or re-checking the list
-    const el = document.documentElement;
-    if (state.sweeping) el.setAttribute('data-wsv-busy', String(Date.now()));
-    else el.removeAttribute('data-wsv-busy');
+    polys.forEach((it, i) => state.polygons.push(mkArea(it.geometry, it.name || (polys.length > 1 ? `${base} #${i + 1}` : base))));
+    log.info(`imported ${polys.length} polygon(s) from ${file.name}`);
   }
 
   // ----------------------------------------------------------------- scan
@@ -1793,7 +1748,7 @@
       log.info(`scan deferred: map still loading (retry ${Math.min(retries + 1, MAX_RETRIES)}/${MAX_RETRIES})`);
       setStatus('Waiting for map data...');
       clearTimeout(retryTimer);
-      if (retries++ < MAX_RETRIES) retryTimer = setTimeout(() => { if (state.autoMove) run(); }, 700);
+      if (retries++ < MAX_RETRIES) retryTimer = setTimeout(() => { if (state.autoMove) scan().catch(onScanError); }, 700);
       return;
     }
     retries = 0;
@@ -1803,6 +1758,7 @@
       const [all, extent, center] = await Promise.all([getSegments(), sdk.Map.getMapExtent(), sdk.Map.getMapCenter()]);
       if (mine !== token) return;
       state.center = center;
+      state.viewExt = extent;
       if (!all.length) { log.info('scan: no segments loaded'); return setStatus('No segments loaded at this zoom. Zoom in or pan.'); }
       const sel = await selectCandidates(all, extent);
       if (mine !== token) return;
@@ -1821,7 +1777,7 @@
       const sk = state.skip || {};
       const skipTxt = (sk.nb || sk.nm) ? ` \u00B7 skipped ${sk.nb ? `${sk.nb} neighbours-not-loaded` : ''}${sk.nb && sk.nm ? ', ' : ''}${sk.nm ? `${sk.nm} names-not-loaded` : ''}` : '';
       let outsideTxt = '';
-      if (state.scope === 'area' && !sel.cands.length) {
+      if (state.scope === 'area' && !state.alsoView && !sel.cands.length) {
         const ar = areasForKey();
         if (ar.length && !ar.some(a => extent[2] >= a.bbox[0] && extent[0] <= a.bbox[2] && extent[3] >= a.bbox[1] && extent[1] <= a.bbox[3])) outsideTxt = ' \u00B7 the map is outside the selected area, nothing to scan here (pick Viewport to check this place)';
       }
@@ -1936,7 +1892,6 @@
   async function liveRevalidate() {
     if (liveBusy) { liveAgain = true; return; }
     if (!state.enabled || state.sweeping) return;
-    if (svraBusy()) { scheduleLive(); return; }       // the edited ids are kept for later
     liveBusy = true;
     try {
       const segIds = [...liveSegs], nodeIds = [...liveNodes];
@@ -2018,7 +1973,6 @@
   async function recheckList() {
     if (rechecking) { state.sweepCancel = true; return setStatus('Stopping re-check...'); }
     if (state.sweeping) return setStatus('Stop the sweep first.');
-    if (svraBusy()) return setStatus('Road Assistant is working. Re-check when it has finished.');
     if (!state.enabled) return setStatus('Validator off');
     const queue = new Map(state.view.map(e => [e.id, e]));
     const total = queue.size;
@@ -2081,17 +2035,13 @@
     if (state.scope === 'area') {                    // the list and map show only the selected area (managed, drive or imported)
       const areas = areasForKey();
       const inside = (m, ar) => m[0] >= ar.bbox[0] && m[0] <= ar.bbox[2] && m[1] >= ar.bbox[1] && m[1] <= ar.bbox[3] && polygonContains(m, ar.geometry);
-      a = a.filter(e => areas.some(ar => inside(e.mid, ar)));
+      const x = state.alsoView && !state.sweeping ? state.viewExt : null;
+      const onScreen = m => !!x && m[0] >= x[0] && m[0] <= x[2] && m[1] >= x[1] && m[1] <= x[3];
+      a = a.filter(e => areas.some(ar => inside(e.mid, ar)) || onScreen(e.mid));
     }
+    if (state.filterSev !== 'all') a = a.filter(e => e.sev === state.filterSev);
+    if (state.filterRule !== 'all') a = a.filter(e => e.vis.includes(state.filterRule));
     if (state.hideVisited) a = a.filter(e => !state.visited.has(e.id));
-    // Counts for the filter buttons are taken before their own filter, so every choice stays visible.
-    const sevCounts = { error: 0, warning: 0, note: 0 };
-    a.forEach(e => { sevCounts[e.sev]++; });
-    if (state.filterSevs.length) a = a.filter(e => state.filterSevs.includes(e.sev));
-    const ruleCounts = new Map();
-    a.forEach(e => e.vis.forEach(id => ruleCounts.set(id, (ruleCounts.get(id) || 0) + 1)));
-    state.facets = { sevCounts, ruleCounts };
-    if (state.filterRules.length) a = a.filter(e => e.vis.some(id => state.filterRules.includes(id)));
     if (state.sortBy === 'distance' && state.center) {
       a.forEach(e => { e.dist = distM(state.center, e.mid); });
       a.sort((x, y) => x.dist - y.dist);
@@ -2145,55 +2095,14 @@
     G_TEMP_LINKED: 'Google says temporarily closed. Check, and mark the place temporarily closed if appropriate.',
     G_NOT_IN_WAZE: 'Google shows this place but no Waze place is linked. Check whether it should be added.'
   };
-  function toggleFilter(key, value) {
-    state[key] = state[key].includes(value) ? state[key].filter(x => x !== value) : [...state[key], value];
-    applyFilters();
-  }
-  function clearFilters() {
-    state.filterSevs = []; state.filterRules = [];
-    applyFilters();
-  }
-  function applyFilters() {
-    state.listLimit = PAGE;
-    persistSoon();
-    refreshView();
-    if (ui.list) ui.list.scrollTop = 0;
-  }
-  function renderFilterBar() {                       // sits above the list, so it never scrolls away with the results
-    const { sevCounts, ruleCounts } = state.facets || { sevCounts: {}, ruleCounts: new Map() };
-    const pill = (text, colour, on, title, onclick) => {
-      const b = h('button', { type: 'button', textContent: `${on ? '\u2713 ' : ''}${text}`, title,
-        style: `margin:1px 3px 2px 0;padding:1px 7px;border:1px solid ${colour};border-radius:9px;cursor:pointer;font-size:11px;text-align:left;` +
-          (on ? `background:${colour};color:#fff;font-weight:bold;` : 'background:transparent;color:inherit;') });
-      b.setAttribute('aria-pressed', String(on));
-      b.onclick = onclick;
-      return b;
-    };
-    const keepScroll = ui.ruleBox.scrollTop;
-    ui.sevBox.textContent = '';
-    for (const k of ['error', 'warning', 'note'])
-      ui.sevBox.append(pill(`${SEV_NAME[k]} ${sevCounts[k] || 0}`, PALETTE[k], state.filterSevs.includes(k), 'Click to select or unselect', () => toggleFilter('filterSevs', k)));
-    const active = state.filterSevs.length + state.filterRules.length;
-    const clear = h('button', { type: 'button', textContent: active ? `Clear (${active})` : 'Clear', disabled: !active, title: 'Show all severities and rules', style: 'font-size:11px;margin-left:4px' });
-    clear.onclick = clearFilters;
-    ui.sevBox.append(clear);
-    ui.ruleBox.textContent = '';
-    const ids = new Set([...ruleCounts.keys(), ...state.filterRules]);   // a selected rule stays, even at 0, so it can be unselected
-    [...ids].sort((a, b) => RANK[TIER[RULE_BY_ID[b].sev]] - RANK[TIER[RULE_BY_ID[a].sev]] || (ruleCounts.get(b) || 0) - (ruleCounts.get(a) || 0))
-      .forEach(id => {
-        const label = RULE_BY_ID[id].label;
-        ui.ruleBox.append(pill(`${label.replace(/\s*\([^)]*\)$/, '')} \u00D7${ruleCounts.get(id) || 0}`, PALETTE[TIER[RULE_BY_ID[id].sev]], state.filterRules.includes(id), label, () => toggleFilter('filterRules', id)));
-      });
-    ui.ruleBox.scrollTop = keepScroll;
-  }
   function renderList() {
-    renderFilterBar();
     const keepScroll = ui.list.scrollTop;            // rebuilding the list must not move it
     const v = state.view;
     const idx = v.findIndex(e => e.id === state.currentId);
-    ui.pos.textContent = `${idx >= 0 ? idx + 1 : '-'} / ${v.length}  (stored ${state.store.size})`;
+    const n = sev => v.filter(e => e.sev === sev).length;
+    ui.pos.textContent = `${idx >= 0 ? idx + 1 : '-'} / ${v.length}  · ${n('error')} errors · ${n('warning')} warnings · ${n('note')} notes (stored ${state.store.size})`;
     ui.list.textContent = '';
-    if (ui.listOptSum) ui.listOptSum.textContent = state.hideVisited ? 'List options (filter on)' : 'List options';
+    if (ui.listOptSum) ui.listOptSum.textContent = state.filterSev !== 'all' || state.filterRule !== 'all' || state.hideVisited ? 'List options (filter on)' : 'List options';
     renderRecent();
     let shown = 0;
     for (const sev of ['error', 'warning', 'note']) {
@@ -2206,13 +2115,22 @@
       head.onclick = () => { state.collapsed[sev] = !collapsed; persistSoon(); renderList(); };
       ui.list.append(head);
       if (collapsed) continue;
+      const counts = new Map();
+      grp.forEach(e => e.vis.forEach(id => { if (TIER[RULE_BY_ID[id].sev] === sev) counts.set(id, (counts.get(id) || 0) + 1); }));
+      const chips = h('div', { style: 'padding:3px 4px;background:var(--wsv-sub);border-bottom:1px solid var(--wsv-line)' });
+      [...counts].sort((a, b) => b[1] - a[1]).forEach(([id, c]) => {
+        const chip = h('span', { textContent: `${RULE_BY_ID[id].label} ×${c}`, title: 'Click to filter by this rule',
+          style: `display:inline-block;margin:1px 3px 1px 0;padding:0 6px;border:1px solid ${PALETTE[sev]};border-radius:9px;cursor:pointer;font-size:11px;` + (state.filterRule === id ? `background:${PALETTE[sev]};color:#fff;` : '') });
+        chip.onclick = () => { state.filterRule = state.filterRule === id ? 'all' : id; if (ui.ruleSel) ui.ruleSel.value = state.filterRule; state.listLimit = PAGE; persistSoon(); refreshView(); };
+        chips.append(chip);
+      });
+      ui.list.append(chips);
       for (const e of grp) {
         if (shown >= state.listLimit) break;
         shown++;
         const row = document.createElement('div');
         row.dataset.id = e.id;
-        const ordered = [...e.vis].sort((x, y) => state.filterRules.includes(y) - state.filterRules.includes(x));   // matching rules first
-        const labels = ordered.map(id => RULE_BY_ID[id].label);
+        const labels = e.vis.map(id => RULE_BY_ID[id].label);
         row.title = labels.join('\n');
         row.style.cssText = `padding:3px 4px;border-left:6px solid ${PALETTE[sev]};border-bottom:1px solid var(--wsv-line);cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;` +
           (state.visited.has(e.id) ? 'opacity:.55;' : '') + (e.id === state.currentId ? 'background:var(--wsv-sel);' : '');
@@ -2220,7 +2138,7 @@
         if (state.verbose) {
           row.style.whiteSpace = 'normal'; row.style.overflow = 'visible';
           row.append(h('div', { textContent: `#${e.id}${dist}`, style: 'font-weight:bold' }));
-          for (const id of ordered) row.append(h('div', { textContent: `\u2022 ${RULE_BY_ID[id].label}${HINTS[id] ? ' \u2014 ' + HINTS[id] : ''}`, style: 'font-size:12px;margin-left:6px;color:var(--wsv-text)' }));
+          for (const id of e.vis) row.append(h('div', { textContent: `\u2022 ${RULE_BY_ID[id].label}${HINTS[id] ? ' \u2014 ' + HINTS[id] : ''}`, style: 'font-size:12px;margin-left:6px;color:var(--wsv-text)' }));
         } else row.textContent = `#${e.id}  ${labels.join(' \u00B7 ')}${dist}`;
         row.onclick = () => goTo(e);
         ui.list.append(row);
@@ -2559,6 +2477,7 @@
     try {
       const extent = extentArg || await sdk.Map.getMapExtent();
       const all = await sdk.DataModel.Venues.getAll();
+      state.viewExt = extent;
       if (mine !== ptoken) return;
       if (!all.length) return setPStatus('No places loaded here. Zoom in or pan.');
       const inView = v => { const m = placeMid(v); return !!m && m[0] >= extent[0] && m[0] <= extent[2] && m[1] >= extent[1] && m[1] <= extent[3]; };
@@ -2566,11 +2485,16 @@
       if (state.scope === 'viewport') cands = all.filter(inView);
       else {
         const areas = areasForKey();
-        if (!areas.length) return setPStatus('That area is not available. Pick another, or import a polygon.');
+        const alsoView = state.alsoView && !state.sweeping;
+        if (!areas.length && !alsoView) return setPStatus('That area is not available. Pick another, or import a polygon.');
         cands = (state.limitToViewport ? all.filter(inView) : all).filter(v => {
           const m = placeMid(v);
           return !!m && areas.some(a => m[0] >= a.bbox[0] && m[0] <= a.bbox[2] && m[1] >= a.bbox[1] && m[1] <= a.bbox[3] && polygonContains(m, a.geometry));
         });
+        if (alsoView) {
+          const seen = new Set(cands);
+          all.forEach(v => { if (!seen.has(v) && inView(v)) cands.push(v); });
+        }
       }
       const rules = allPRules().filter(r => state.pRules[r.id]);
       if (!rules.length) { state.pstore.clear(); await renderPlaces(); return setPStatus('No place rules ticked.'); }
@@ -2635,21 +2559,23 @@
     const arr = mdl.getObjectArray() || [];
     if (!gpLogged && arr.length) { gpLogged = true; const a0 = A(arr[0]); log.info(`google places in WME: ${arr.length}; fields: ${Object.keys(a0).join(',')}; businessStatus=${fmt(a0.businessStatus)} linked=${fmt(a0.linkedWazeVenueIds)} displayNames=${fmt(a0.displayNames).slice(0, 120)}`); }
     const areas = state.scope === 'viewport' ? null : areasForKey();
-    // Google POI Checker says on the page what it covers. Absent (not installed or not started): we check as before.
-    const gpc = state.deferGoogle ? String(document.documentElement.getAttribute('data-gpc-covers') || '').split(',') : [];
     let kept = 0;
     for (const o of arr) {
       const a = A(o), geo = a.geoJSONGeometry;
       const mid = geo && geo.coordinates ? placeMid({ geometry: geo }) : null;
       if (!mid) continue;
-      if (areas) { if (!areas.some(ar => mid[0] >= ar.bbox[0] && mid[0] <= ar.bbox[2] && mid[1] >= ar.bbox[1] && mid[1] <= ar.bbox[3] && polygonContains(mid, ar.geometry))) continue; if (state.limitToViewport && !(mid[0] >= extent[0] && mid[0] <= extent[2] && mid[1] >= extent[1] && mid[1] <= extent[3])) continue; }
+      if (areas) {
+        const inExt = mid[0] >= extent[0] && mid[0] <= extent[2] && mid[1] >= extent[1] && mid[1] <= extent[3];
+        const inArea = areas.some(ar => mid[0] >= ar.bbox[0] && mid[0] <= ar.bbox[2] && mid[1] >= ar.bbox[1] && mid[1] <= ar.bbox[3] && polygonContains(mid, ar.geometry));
+        if (!(inArea && (!state.limitToViewport || inExt)) && !(state.alsoView && !state.sweeping && inExt)) continue;
+      }
       else if (!(mid[0] >= extent[0] && mid[0] <= extent[2] && mid[1] >= extent[1] && mid[1] <= extent[3])) continue;
       const linked = Array.isArray(a.linkedWazeVenueIds) ? a.linkedWazeVenueIds : [];
       const st = String(a.businessStatus == null ? '' : a.businessStatus).toUpperCase();
       const perm = /PERMANENT/.test(st), temp = /TEMPOR/.test(st);
       const hits = [];
-      if (linked.length && perm && state.pRules.G_CLOSED_LINKED && !gpc.includes('closed')) hits.push('G_CLOSED_LINKED');
-      if (linked.length && temp && state.pRules.G_TEMP_LINKED && !gpc.includes('temp')) hits.push('G_TEMP_LINKED');
+      if (linked.length && perm && state.pRules.G_CLOSED_LINKED) hits.push('G_CLOSED_LINKED');
+      if (linked.length && temp && state.pRules.G_TEMP_LINKED) hits.push('G_TEMP_LINKED');
       if (!linked.length && !perm && !temp && state.pRules.G_NOT_IN_WAZE) hits.push('G_NOT_IN_WAZE');
       if (!hits.length) continue;
       const gid = String(a.id == null ? o.id : a.id);
@@ -2667,7 +2593,9 @@
     }
     if (state.scope === 'area') {
       const areas = areasForKey();
-      a = a.filter(e => areas.some(ar => e.mid[0] >= ar.bbox[0] && e.mid[0] <= ar.bbox[2] && e.mid[1] >= ar.bbox[1] && e.mid[1] <= ar.bbox[3] && polygonContains(e.mid, ar.geometry)));
+      const x = state.alsoView && !state.sweeping ? state.viewExt : null;
+      a = a.filter(e => areas.some(ar => e.mid[0] >= ar.bbox[0] && e.mid[0] <= ar.bbox[2] && e.mid[1] >= ar.bbox[1] && e.mid[1] <= ar.bbox[3] && polygonContains(e.mid, ar.geometry))
+        || (!!x && e.mid[0] >= x[0] && e.mid[0] <= x[2] && e.mid[1] >= x[1] && e.mid[1] <= x[3]));
     }
     if (state.pSev !== 'all') a = a.filter(e => e.sev === state.pSev);
     if (state.pMark === 'unmarked') a = a.filter(e => !state.placeTags[e.id]);
@@ -2918,7 +2846,6 @@
         if (v) await scanPlaces(); else { await sdk.Map.removeAllFeaturesFromLayer({ layerName: PLACE_LAYER }); setPStatus('Place check off'); }
       }),
       h('div', { style: 'font-size:11px;color:var(--wsv-muted)' }, 'Uses the Area chosen in the Roads tab. G opens Google Maps for you to look at reviews and photos; ⚑ marks a place checked, closed or moved.'),
-      mkCheck('Leave closed linked places to Google POI Checker (only when it is running; press its Scan Venues)', state.deferGoogle, v => { state.deferGoogle = v; persistSoon(); if (state.placesOn) scanPlaces().catch(e => log.warn('place scan', e)); }),
       h('div', { style: 'margin-top:6px' }, mkBtn('Scan places', () => { if (!state.placesOn) return setPStatus('Tick "Check places" first.'); scanPlaces(); }, { style: 'font-weight:bold' }), ' ',
         mkBtn('Export CSV', exportPlacesCsv), ' ', mkBtn('Probe suggestions', () => probeSuggestions().catch(e => log.error('probe failed', e)), { title: 'Logs what the SDK offers as edit suggestions, for checking whether Google place suggestions are included' })),
     );
@@ -3007,6 +2934,22 @@ ${THEME_SEL}[data-wsv-theme="dark"] { color-scheme: dark;
     const sel = h('select');
     opts.forEach(([v, t]) => sel.append(new Option(t, v)));
     sel.value = value;
+    sel.onchange = () => onchange(sel.value);
+    return sel;
+  };
+  const mkRuleSelect = (value, onchange) => {       // grouped by category, readable labels, worst tier first
+    const sel = h('select', { style: 'max-width:100%' });
+    sel.append(new Option('All rules', 'all'));
+    for (const [cat, title] of CATS) {
+      const rules = RULES.filter(r => r.cat === cat);
+      if (!rules.length) continue;
+      const og = document.createElement('optgroup');
+      og.label = title;
+      rules.slice().sort((a, b) => RANK[TIER[b.sev]] - RANK[TIER[a.sev]])
+        .forEach(r => og.append(new Option(`${{ error: '\u25CF', warning: '\u25D0', note: '\u25CB' }[TIER[r.sev]]} ${r.label}`, r.id)));
+      sel.append(og);
+    }
+    sel.value = [...sel.options].some(o => o.value === value) ? value : 'all';
     sel.onchange = () => onchange(sel.value);
     return sel;
   };
@@ -3107,7 +3050,6 @@ ${THEME_SEL}[data-wsv-theme="dark"] { color-scheme: dark;
       ui.file.value = '';
       if (!files.length) return;
       const before = state.polygons.length;
-      let marked = 0, summary = '';
       for (const f of files) {
         try {
           if (await isResultsCsv(f)) {
@@ -3116,17 +3058,12 @@ ${THEME_SEL}[data-wsv-theme="dark"] { color-scheme: dark;
             setStatus(`Restored ${r.added} issue(s) from ${f.name}${r.skipped ? ` (${r.skipped} rows skipped)` : ''}. Click an item to re-check it.`);
             continue;
           }
-          setStatus(`Importing ${f.name}...`);
-          const r = await importFile(f);
-          marked += r.swept; summary = r.text;
+          setStatus(`Importing ${f.name}...`); await importFile(f);
         }
         catch (e) { log.error('import failed', f.name, e); setStatus(`Import failed: ${e.message}`); }
       }
       const added = state.polygons.length - before;
       if (added > 0) { persistPolygons(); buildAreaSelect(); await chooseArea(added === 1 ? `custom:${before}` : 'custom:all', true); }
-      if (marked) await drawScopeOutline();
-      if (added > 0 || marked) saveResults();
-      if (summary) setStatus(summary);
     };
     const importBtn = mkBtn('Import', () => ui.file.click());
     ui.splitKm = h('input', { type: 'number', min: 1, max: 100, step: 1, value: 5, style: 'width:48px' });
@@ -3148,7 +3085,6 @@ ${THEME_SEL}[data-wsv-theme="dark"] { color-scheme: dark;
       await chooseArea(`custom:${first}`, true);
       setStatus(`Split into ${kids.length} cells of about ${km} km that follow the original border. Pick a cell or "All" in the Area list to sweep.`);
     });
-    const exportBtn = mkBtn('Export', exportPolygons, { title: 'Save your polygons as a GeoJSON file. Pick one in Area to export only that one.' });
     const clearPolyBtn = mkBtn('Clear', async () => {
       state.polygons = [];
       persistPolygons();
@@ -3177,6 +3113,10 @@ ${THEME_SEL}[data-wsv-theme="dark"] { color-scheme: dark;
     const zoomInput = h('input', { type: 'number', min: 1, max: 30, value: state.zoomTo, style: 'width:48px' });
     zoomInput.onchange = () => { state.zoomTo = Number(zoomInput.value) || 17; };
     const filters = h('div', { style: 'margin-top:4px' },
+      mkSelect([['all', 'All severities'], ...Object.keys(RANK).sort((a, b) => RANK[b] - RANK[a]).map(k => [k, SEV_NAME[k]])], state.filterSev,
+        v => { state.filterSev = v; state.listLimit = PAGE; refreshView(); }), ' ',
+      (ui.ruleSel = mkRuleSelect(state.filterRule,
+        v => { state.filterRule = v; state.listLimit = PAGE; refreshView(); })), ' ',
       mkSelect([['severity', 'Sort: severity'], ['distance', 'Sort: distance'], ['id', 'Sort: segment id']], state.sortBy,
         v => { state.sortBy = v; refreshView(); }));
     ui.listOptSum = h('summary', { textContent: 'List options', style: 'cursor:pointer;font-size:12px' });
@@ -3189,8 +3129,8 @@ ${THEME_SEL}[data-wsv-theme="dark"] { color-scheme: dark;
       mkCheck('Select segment when jumping (hides this tab while selected)', state.selectOnJump, v => { state.selectOnJump = v; })), 'list:options', false);
     const results = section('Error list', true,
       listOptions,
-      (ui.sevBox = h('div', { style: 'margin-top:4px' })),
-      (ui.ruleBox = h('div', { style: 'margin-top:2px;max-height:96px;overflow:auto' })),
+      h('div', { style: 'font-size:11px;margin-top:4px' },
+        ...['error', 'warning', 'note'].map(k => h('span', { style: 'margin-right:10px' }, h('span', { textContent: '\u25CF ', className: `wsv-dot-${k}`, style: `color:${PALETTE[k]}` }), SEV_NAME[k]))),
       h('div', { style: 'margin-top:4px' }, mkBtn('\u25C0 Prev', () => step(-1)), ui.pos, mkBtn('Next \u25B6', () => step(1))),
       ui.list,
       h('div', { style: 'margin-top:4px' },
@@ -3279,8 +3219,7 @@ ${THEME_SEL}[data-wsv-theme="dark"] { color-scheme: dark;
     ui.sweepSlot = h('div');                       // holds the sweep controls while a sweep runs
     const areaBox = section('Area and sweep', false,
       h('div', { style: 'margin-top:4px' }, 'Area: ', ui.area),
-      h('div', { style: 'margin-top:4px' }, drawBtn, ' ', importBtn, ' ', exportBtn, ' ', clearPolyBtn), ui.sweepHome, ui.file,
-      mkCheck('Export with swept marks', state.exportSwept, v => { state.exportSwept = v; persistSoon(); }),
+      h('div', { style: 'margin-top:4px' }, drawBtn, ' ', importBtn, ' ', clearPolyBtn), ui.sweepHome, ui.file,
       h('div', { style: 'margin-top:4px;font-size:12px' }, 'Split the selected area into cells of ', ui.splitKm, ' km ', splitBtn, ' ', h('label', {}, ui.splitReplace, ' replace the original')),
       h('div', { style: 'margin-top:4px' }, mkBtn('Fit area', () => fitAreas(areasForKey(), false)), ' ', mkBtn('Go to corner', () => fitAreas(areasForKey(), true)), ' ',
         mkBtn('Mark all unswept', async () => { [...state.polygons, ...state.managedAreas, ...(state.driveAreas || [])].forEach(a => { a.done = false; }); await drawScopeOutline(); saveResults(); })),
@@ -3290,6 +3229,7 @@ ${THEME_SEL}[data-wsv-theme="dark"] { color-scheme: dark;
     );
     const scanBox = section('Scan options and triggers', false,
       mkCheck('Limit to screen viewport (area scopes)', state.limitToViewport, v => { state.limitToViewport = v; run(); }),
+      mkCheck('Also check the screen while an area is selected (panning and editing outside it still show issues)', state.alsoView, v => { state.alsoView = v; run(); }),
       keep('loadMP', mkCheck('Include Waze map problems (shows WME\'s Map Problems layer so they load)', state.loadMP, async v => {
         state.loadMP = v;
         if (v) await ensureMpLayer();
@@ -3628,13 +3568,7 @@ ${THEME_SEL}[data-wsv-theme="dark"] { color-scheme: dark;
     buildUi(root);
     if (state.placesOn) scanPlaces().catch(e => log.warn('place scan', e));
 
-    run = debounce(() => {
-      if (state.sweeping) return;
-      if (!state.autoMove) return setStatus('Settings changed. Press Scan Now.');
-      if (svraBusy()) { setStatus(SVRA_WAIT); run(); return; }   // try again until it has finished
-      scan().catch(onScanError);
-    }, 500);
-    setInterval(publishBusy, 250);
+    run = debounce(() => { if (state.sweeping) return; if (state.autoMove) scan().catch(onScanError); else setStatus('Settings changed. Press Scan Now.'); }, 500);
     ['wme-map-data-loaded', 'wme-map-zoom-changed', 'wme-map-move-end'].forEach(n => on(n, run));
     on('wme-after-edit', collectEdited);
     on('wme-selection-changed', paintEditBoxSoon);
