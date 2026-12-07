@@ -6,7 +6,7 @@
 // @supportURL   https://github.com/dinkaftac/wme-segment-validator/issues
 // @updateURL    https://raw.githubusercontent.com/dinkaftac/wme-segment-validator/main/wme-segment-validator.user.js
 // @downloadURL  https://raw.githubusercontent.com/dinkaftac/wme-segment-validator/main/wme-segment-validator.user.js
-// @version      0.35.0
+// @version      0.35.1
 // @description  Segment validator: viewport / managed area / driven area / custom polygon (draw or shapefile), save-triggered re-checks, soft highlights under the roads, clickable error list. Official WME SDK only.
 // @match        https://www.waze.com/*/editor*
 // @match        https://beta.waze.com/*/editor*
@@ -23,7 +23,7 @@
 
   const ID = 'wme-segment-validator';
   const NAME = 'Segment Validator';
-  const VERSION = '0.35.0';
+  const VERSION = '0.35.1';
   const LAYER = 'segment-validator-highlights';
   const HALO_LAYER = 'segment-validator-current';   // halo behind the highlight for the focused segment
   const SCOPE_LAYER = 'segment-validator-scope';
@@ -3714,7 +3714,9 @@ ${THEME_SEL}[data-wsv-theme="dark"] { color-scheme: dark;
         const b = g.bbox, e = state.viewExt;
         ok = !(e[2] < b[0] || e[0] > b[2] || e[3] < b[1] || e[1] > b[3]);
       }
-      ui.gapNote.textContent = ok ? g.text : '';
+      const shown = ok ? g.text : '';
+      if (shown !== ui.gapNote.textContent) log.info(shown ? `gap notice shown: ${shown}` : `gap notice hidden (${g && g.text ? (state.showGap ? 'map is away from the scanned area' : 'switched off') : 'no notice from Road Assistant'})`);
+      ui.gapNote.textContent = shown;
       ui.gapNote.style.display = ok ? '' : 'none';
     };
     setInterval(showGapNote, 1500);
