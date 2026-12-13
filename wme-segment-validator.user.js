@@ -6,7 +6,7 @@
 // @supportURL   https://github.com/dinkaftac/wme-segment-validator/issues
 // @updateURL    https://raw.githubusercontent.com/dinkaftac/wme-segment-validator/main/wme-segment-validator.user.js
 // @downloadURL  https://raw.githubusercontent.com/dinkaftac/wme-segment-validator/main/wme-segment-validator.user.js
-// @version      0.36.0
+// @version      0.36.1
 // @description  Segment validator: viewport / managed area / driven area / custom polygon (draw or shapefile), save-triggered re-checks, soft highlights under the roads, clickable error list. Official WME SDK only.
 // @match        https://www.waze.com/*/editor*
 // @match        https://beta.waze.com/*/editor*
@@ -23,7 +23,7 @@
 
   const ID = 'wme-segment-validator';
   const NAME = 'Segment Validator';
-  const VERSION = '0.36.0';
+  const VERSION = '0.36.1';
   const LAYER = 'segment-validator-highlights';
   const HALO_LAYER = 'segment-validator-current';   // halo behind the highlight for the focused segment
   const SCOPE_LAYER = 'segment-validator-scope';
@@ -78,6 +78,7 @@
     alsoView: true,           // area scope: ALSO check what is on screen (panning, editing outside the area)
     viewExt: null,            // map extent of the last scan, used to keep on-screen results listed in area scope
     showSections: false,      // draw the borders + names of every imported / drawn section
+    showEditable: false,      // outline the editable area exactly as the script reads it
     placesOn: false, uiTab: 'roads', pHideChecked: false, pSev: 'all', pRuleF: 'all', pMark: 'all', pSort: 'sev', pQ: '', pCustom: [], staleYears: 3, pRules: {}, pstore: new Map(), pview: [], pCur: null, placeTags: {},
     skipDone: false,          // sweep only sections not yet swept this session
     exportSwept: true,        // polygon export: include which sections are already swept
@@ -1015,7 +1016,7 @@
   const RESULTS_KEY = 'wme-segment-validator:results:v1';
   const PTAGS_KEY = 'wme-segment-validator:place-tags:v1';   // places you marked checked / closed / moved   // swept sections + issues found, kept across reloads
   const PERSIST = ['enabled', 'autoMove', 'highlightOnly', 'autoSave', 'accumulate', 'loadMP', 'limitToViewport', 'alsoView', 'showGap', 'scanWhole', 'autoNext', 'autoNextSweep', 'abbrevPattern',
-    'editFocus', 'extraWidth', 'hlStyle', 'hlPattern', 'lineWidth', 'hlAbove', 'colError', 'colWarning', 'colNote', 'colCurrent', 'nearMissM', 'layerOpacity', 'filterSevs', 'filterRules', 'sortBy', 'hideVisited', 'zoomTo', 'selectOnJump', 'exportSwept', 'deferGoogle', 'sweepZoom', 'bgEnabled', 'showSections', 'skipDone', 'placesOn', 'uiTab', 'pHideChecked', 'pSev', 'pRuleF', 'pMark', 'pSort', 'staleYears', 'mpHidden', 'verbose', 'editBox', 'theme', 'darkFrom', 'darkTo'];
+    'editFocus', 'extraWidth', 'hlStyle', 'hlPattern', 'lineWidth', 'showEditable', 'hlAbove', 'colError', 'colWarning', 'colNote', 'colCurrent', 'nearMissM', 'layerOpacity', 'filterSevs', 'filterRules', 'sortBy', 'hideVisited', 'zoomTo', 'selectOnJump', 'exportSwept', 'deferGoogle', 'sweepZoom', 'bgEnabled', 'showSections', 'skipDone', 'placesOn', 'uiTab', 'pHideChecked', 'pSev', 'pRuleF', 'pMark', 'pSort', 'staleYears', 'mpHidden', 'verbose', 'editBox', 'theme', 'darkFrom', 'darkTo'];
   let savedAreaKey = 'viewport';
   const kv = {
     get(k) { try { const t = localStorage.getItem(k); return t ? JSON.parse(t) : null; } catch (e) { return null; } },
@@ -1708,12 +1709,15 @@
   async function drawBoundaries() {                // every imported / drawn section, with its name, whether selected or not
     try {
       await sdk.Map.removeAllFeaturesFromLayer({ layerName: BORDER_LAYER });
-      if (!state.showSections || !state.polygons.length) return;
-      await sdk.Map.addFeaturesToLayer({
-        layerName: BORDER_LAYER,
-        features: state.polygons.slice(0, 500).map((a, i) => ({ type: 'Feature', id: `sec-${i}`, geometry: a.geometry,
-          properties: { label: (a.done ? '\u2713 ' : '') + a.name, color: a.done ? '#2e7d32' : '#e65100' } })),
-      });
+      const features = !state.showSections ? [] : state.polygons.slice(0, 500).map((a, i) => ({ type: 'Feature', id: `sec-${i}`, geometry: a.geometry,
+        properties: { label: (a.done ? '\u2713 ' : '') + a.name, color: a.done ? '#2e7d32' : '#e65100' } }));
+      if (state.showEditable) {
+        const polys = await editablePolygons();
+        polys.forEach((coordinates, i) => features.push({ type: 'Feature', id: `editable-${i}`, geometry: { type: 'Polygon', coordinates },
+          properties: { label: '', color: '#00e5ff' } }));
+        log.info(`editable area outline: ${polys.length} polygon(s), ${polys.reduce((n, p) => n + p[0].length, 0)} points`);
+      }
+      if (features.length) await sdk.Map.addFeaturesToLayer({ layerName: BORDER_LAYER, features });
     } catch (e) { warnOnce('borders', e); }
   }
   async function updateHere() {                    // "you are in section X" for the map centre (like Mapraid's top bar)
@@ -3429,6 +3433,7 @@ ${THEME_SEL}[data-wsv-theme="dark"] { color-scheme: dark;
         mkBtn('Mark all unswept', async () => { [...state.polygons, ...state.managedAreas, ...(state.driveAreas || [])].forEach(a => { a.done = false; }); await drawScopeOutline(); saveResults(); })),
       ui.here,
       keep('showSections', mkCheck('Show section borders and names on the map', state.showSections, async v => { state.showSections = v; await drawBoundaries(); })),
+      mkCheck('Show the editable area the script reads (cyan outline)', state.showEditable, async v => { state.showEditable = v; persistSoon(); await drawBoundaries(); }),
       mkCheck('Skip sections already swept', state.skipDone, v => { state.skipDone = v; }),
     );
     const scanBox = section('Scan options and triggers', false,
