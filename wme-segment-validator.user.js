@@ -6,7 +6,7 @@
 // @supportURL   https://github.com/dinkaftac/wme-segment-validator/issues
 // @updateURL    https://raw.githubusercontent.com/dinkaftac/wme-segment-validator/main/wme-segment-validator.user.js
 // @downloadURL  https://raw.githubusercontent.com/dinkaftac/wme-segment-validator/main/wme-segment-validator.user.js
-// @version      0.35.1
+// @version      0.36.0
 // @description  Segment validator: viewport / managed area / driven area / custom polygon (draw or shapefile), save-triggered re-checks, soft highlights under the roads, clickable error list. Official WME SDK only.
 // @match        https://www.waze.com/*/editor*
 // @match        https://beta.waze.com/*/editor*
@@ -23,7 +23,7 @@
 
   const ID = 'wme-segment-validator';
   const NAME = 'Segment Validator';
-  const VERSION = '0.35.1';
+  const VERSION = '0.36.0';
   const LAYER = 'segment-validator-highlights';
   const HALO_LAYER = 'segment-validator-current';   // halo behind the highlight for the focused segment
   const SCOPE_LAYER = 'segment-validator-scope';
@@ -261,38 +261,107 @@
     for (const [x, y] of coords) { if (x < a) a = x; if (y < b) b = y; if (x > c) c = x; if (y > d) d = y; }
     return [a, b, c, d];
   }
-  // ---- split an area into smaller cells that keep the real border (cells are the grid rectangle clipped to the polygon)
-  function clipRing(ring, r) {                       // Sutherland-Hodgman against one rectangle [west, south, east, north]
-    let pts = ring.length > 1 && ring[0][0] === ring[ring.length - 1][0] && ring[0][1] === ring[ring.length - 1][1] ? ring.slice(0, -1) : ring.slice();
-    const planes = [
-      [p => p[0] >= r[0], (a, b) => { const t = (r[0] - a[0]) / (b[0] - a[0]); return [r[0], a[1] + t * (b[1] - a[1])]; }],
-      [p => p[0] <= r[2], (a, b) => { const t = (r[2] - a[0]) / (b[0] - a[0]); return [r[2], a[1] + t * (b[1] - a[1])]; }],
-      [p => p[1] >= r[1], (a, b) => { const t = (r[1] - a[1]) / (b[1] - a[1]); return [a[0] + t * (b[0] - a[0]), r[1]]; }],
-      [p => p[1] <= r[3], (a, b) => { const t = (r[3] - a[1]) / (b[1] - a[1]); return [a[0] + t * (b[0] - a[0]), r[3]]; }],
-    ];
-    for (const [inside, inter] of planes) {
-      const input = pts; pts = [];
-      for (let i = 0; i < input.length; i++) {
-        const cur = input[i], prev = input[(i + input.length - 1) % input.length];
-        if (inside(cur)) { if (!inside(prev)) pts.push(inter(prev, cur)); pts.push(cur); }
-        else if (inside(prev)) pts.push(inter(prev, cur));
+  // ---- split an area into smaller cells that follow the real border: cell = area AND editable area AND grid square
+  const inRings = (pt, rings) => rings.reduce((inside, ring) => inside !== ringContains(pt, ring), false);
+  const signedArea = ring => { let a = 0; for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) a += ring[j][0] * ring[i][1] - ring[i][0] * ring[j][1]; return a / 2; };
+  // Overlap of several regions. Each region is a list of polygons (their union); each polygon is [outer, ...holes].
+  // Returns a list of polygons. Works for any contour: concave, holes, separate pieces.
+  function intersectRegions(regions, rect) {
+    const [ox, oy] = rect, W = rect[2] - ox, H = rect[3] - oy, EPS = 1e-9;
+    const local = regions.map(region => region.map(poly => poly.map(ring => ring.map(p => [p[0] - ox, p[1] - oy]))));
+    local.push([[[[0, 0], [W, 0], [W, H], [0, H]]]]);
+    const inside = p => local.every(region => region.some(poly => inRings(p, poly)));
+    const edges = [];                                 // only edges near this square can be part of the result
+    local.forEach(region => region.forEach(poly => poly.forEach(ring => ring.forEach((a, i) => {
+      const b = ring[(i + 1) % ring.length];
+      if (Math.max(a[0], b[0]) < -EPS || Math.min(a[0], b[0]) > W + EPS || Math.max(a[1], b[1]) < -EPS || Math.min(a[1], b[1]) > H + EPS) return;
+      if (Math.hypot(b[0] - a[0], b[1] - a[1]) > EPS) edges.push({ a, b, cuts: [0, 1] });
+    }))));
+    for (let i = 0; i < edges.length; i++) for (let j = i + 1; j < edges.length; j++) {     // cut edges where they meet
+      const e = edges[i], f = edges[j];
+      const rx = e.b[0] - e.a[0], ry = e.b[1] - e.a[1], sx = f.b[0] - f.a[0], sy = f.b[1] - f.a[1];
+      const den = rx * sy - ry * sx, qx = f.a[0] - e.a[0], qy = f.a[1] - e.a[1];
+      const le = Math.hypot(rx, ry), lf = Math.hypot(sx, sy);
+      if (Math.abs(den) > 1e-12 * le * lf) {
+        const u = (qx * sy - qy * sx) / den, v = (qx * ry - qy * rx) / den;
+        if (u > -EPS / le && u < 1 + EPS / le && v > -EPS / lf && v < 1 + EPS / lf) { e.cuts.push(u); f.cuts.push(v); }
+      } else if (Math.abs(qx * ry - qy * rx) / le < EPS) {                                  // same line, overlapping
+        for (const p of [f.a, f.b]) e.cuts.push(((p[0] - e.a[0]) * rx + (p[1] - e.a[1]) * ry) / (le * le));
+        for (const p of [e.a, e.b]) f.cuts.push(((p[0] - f.a[0]) * sx + (p[1] - f.a[1]) * sy) / (lf * lf));
       }
-      if (!pts.length) return [];
     }
-    return pts.length >= 3 ? [...pts, pts[0]] : [];
+    const nodes = [];                                 // points closer than a few mm become one
+    const grid = new Map();
+    const node = p => {
+      const gx = Math.round(p[0] / 4e-8), gy = Math.round(p[1] / 4e-8);
+      for (let x = gx - 1; x <= gx + 1; x++) for (let y = gy - 1; y <= gy + 1; y++)
+        for (const id of grid.get(`${x},${y}`) || []) if (Math.hypot(nodes[id][0] - p[0], nodes[id][1] - p[1]) < 3e-8) return id;
+      const k = `${gx},${gy}`;
+      if (!grid.has(k)) grid.set(k, []);
+      grid.get(k).push(nodes.length);
+      return nodes.push(p) - 1;
+    };
+    const seen = new Set(), out = new Map();          // border edges of the result, kept with the inside on the left
+    for (const e of edges) {
+      const cuts = e.cuts.filter(u => u >= 0 && u <= 1).sort((x, y) => x - y);
+      const at = u => node([e.a[0] + u * (e.b[0] - e.a[0]), e.a[1] + u * (e.b[1] - e.a[1])]);
+      for (let i = 1; i < cuts.length; i++) {
+        let p = at(cuts[i - 1]), q = at(cuts[i]);
+        const key = p < q ? `${p}:${q}` : `${q}:${p}`;
+        if (p === q || seen.has(key)) continue;
+        seen.add(key);
+        const a = nodes[p], b = nodes[q], len = Math.hypot(b[0] - a[0], b[1] - a[1]);
+        const mx = (a[0] + b[0]) / 2, my = (a[1] + b[1]) / 2, nx = -(b[1] - a[1]) / len * 1e-8, ny = (b[0] - a[0]) / len * 1e-8;
+        const left = inside([mx + nx, my + ny]), right = inside([mx - nx, my - ny]);
+        if (left === right) continue;
+        if (right) [p, q] = [q, p];
+        if (!out.has(p)) out.set(p, []);
+        out.get(p).push(q);
+      }
+    }
+    const rings = [], heading = (p, q) => Math.atan2(nodes[q][1] - nodes[p][1], nodes[q][0] - nodes[p][0]);
+    for (const [start, list] of out) while (list.length) {
+      const ids = [start];
+      let prev = start, cur = list.pop();
+      while (cur !== start) {
+        const next = out.get(cur);
+        if (!next || !next.length) break;
+        const back = heading(cur, prev), turn = q => ((back - heading(cur, q)) % (2 * Math.PI) + 2 * Math.PI) % (2 * Math.PI) || 2 * Math.PI;
+        let best = 0;
+        for (let i = 1; i < next.length; i++) if (turn(next[i]) < turn(next[best])) best = i;
+        ids.push(cur); prev = cur; cur = next.splice(best, 1)[0];
+      }
+      if (cur === start && ids.length >= 3) rings.push(ids.map(i => nodes[i]));
+    }
+    const polys = rings.filter(r => signedArea(r) > 0).map(r => [r]);
+    for (const hole of rings.filter(r => signedArea(r) < 0)) {
+      const a = hole[0], b = hole[1], len = Math.hypot(b[0] - a[0], b[1] - a[1]);
+      const p = [(a[0] + b[0]) / 2 - (b[1] - a[1]) / len * 1e-8, (a[1] + b[1]) / 2 + (b[0] - a[0]) / len * 1e-8];
+      const host = polys.filter(poly => ringContains(p, poly[0])).sort((x, y) => signedArea(x[0]) - signedArea(y[0]))[0];
+      if (host) host.push(hole);
+    }
+    return polys.map(poly => poly.map(ring => [...ring, ring[0]].map(p => [p[0] + ox, p[1] + oy])));
   }
-  const ringArea = ring => { let a = 0; for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) a += (ring[j][0] + ring[i][0]) * (ring[j][1] - ring[i][1]); return Math.abs(a) / 2; };
-  function splitArea(area, km) {
+  async function editablePolygons() {                // the same areas WME shows in its "Editable areas" layer
+    const info = await sdk.State.getUserInfo();
+    const polys = [];
+    for (const a of (info && info.editableAreas) || []) if (a && a.geometry) extractPolygons(a.geometry).forEach(g => polys.push(g.coordinates));
+    return polys;
+  }
+  function splitArea(area, km, editable) {
+    const clip = editable && editable.length ? editable : null;
     const [x0, y0, x1, y1] = area.bbox;
     const dxKm = km / (111.32 * Math.cos(((y0 + y1) / 2) * Math.PI / 180)), dyKm = km / 110.574;
     const nx = Math.max(1, Math.ceil((x1 - x0) / dxKm)), ny = Math.max(1, Math.ceil((y1 - y0) / dyKm));
     const dx = (x1 - x0) / nx, dy = (y1 - y0) / ny, kids = [];
     for (let r = 0; r < ny; r++) for (let c = 0; c < nx; c++) {
       const rect = [x0 + c * dx, y1 - (r + 1) * dy, x0 + (c + 1) * dx, y1 - r * dy];
-      const outer = clipRing(area.geometry.coordinates[0], rect);
-      if (!outer.length || ringArea(outer) < dx * dy * 0.001) continue;      // outside the border, or a crumb
-      const holes = area.geometry.coordinates.slice(1).map(h => clipRing(h, rect)).filter(h => h.length);
-      kids.push(mkArea({ type: 'Polygon', coordinates: [outer, ...holes] }, `${area.name} \u00B7 R${r + 1}C${c + 1}`));
+      const regions = [[area.geometry.coordinates]];
+      if (clip) regions.push(clip);
+      for (const rings of intersectRegions(regions, rect)) {
+        if (signedArea(rings[0]) < dx * dy * 0.001) continue;      // a crumb
+        kids.push(mkArea({ type: 'Polygon', coordinates: rings }, `${area.name} · R${r + 1}C${c + 1}`));
+      }
     }
     return { kids, nx, ny };
   }
@@ -1625,8 +1694,16 @@
       layerName: SCOPE_LAYER,
       features: areas.map((a, i) => ({ type: 'Feature', id: `scope-${i}`, geometry: a.geometry, properties: { color: a.done ? '#2e7d32' : '#3949ab' } })),
     });
+    publishArea(await scopeAreas());
     await drawBoundaries();
     await updateHere();
+  }
+  // Road Assistant, when installed, keeps new suggestions inside the area or cell picked here.
+  function publishArea(areas) {
+    const el = document.documentElement;
+    const data = areas.length ? JSON.stringify({ name: areas.length === 1 ? areas[0].name : `${areas.length} areas`, polygons: areas.map(a => a.geometry.coordinates) }) : '';
+    if (data && data.length < 1e6) el.setAttribute('data-wsv-area', data);
+    else el.removeAttribute('data-wsv-area');
   }
   async function drawBoundaries() {                // every imported / drawn section, with its name, whether selected or not
     try {
@@ -3195,9 +3272,11 @@ ${THEME_SEL}[data-wsv-theme="dark"] { color-scheme: dark;
       const km = Math.max(1, Number(ui.splitKm.value) || 5);
       const parents = areasForKey().filter(a => a && a.geometry && a.geometry.coordinates && a.geometry.coordinates[0]);
       if (!parents.length) return setStatus('Pick an area that has a border first (Imported / drawn).');
+      let editable = [];
+      try { editable = await editablePolygons(); } catch (e) { log.warn('editable area', e); }
       const kids = [];
-      parents.forEach(a => kids.push(...splitArea(a, km).kids));
-      if (!kids.length) return setStatus('The area is smaller than one cell: nothing to split. Try a smaller size.');
+      parents.forEach(a => kids.push(...splitArea(a, km, editable).kids));
+      if (!kids.length) return setStatus(editable.length ? 'No part of this area is inside your editable area: nothing to split.' : 'Nothing to split. Try a smaller size.');
       if (kids.length > 150 && !window.confirm(`This makes ${kids.length} cells. Continue?`)) return;
       const names = new Set(state.polygons.map(a => a.name));
       kids.forEach(k => { let n = k.name, i = 2; while (names.has(n)) n = `${k.name} (${i++})`; k.name = n; names.add(n); });
@@ -3206,7 +3285,7 @@ ${THEME_SEL}[data-wsv-theme="dark"] { color-scheme: dark;
       state.polygons.push(...kids);
       persistPolygons(); buildAreaSelect();
       await chooseArea(`custom:${first}`, true);
-      setStatus(`Split into ${kids.length} cells of about ${km} km that follow the original border. Pick a cell or "All" in the Area list to sweep.`);
+      setStatus(`Split into ${kids.length} cells of about ${km} km ${editable.length ? 'inside your editable area' : '(your editable area could not be read, so only the original border is used)'}. Pick a cell or "All" in the Area list to sweep.`);
     });
     const exportBtn = mkBtn('Export', exportPolygons, { title: 'Save your polygons as a GeoJSON file. Pick one in Area to export only that one.' });
     const clearPolyBtn = mkBtn('Clear', async () => {
